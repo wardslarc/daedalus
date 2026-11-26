@@ -20,12 +20,20 @@
  *                      FAKE:add-alternates adds <common-dir>/objects/info/alternates;
  *                      FAKE:bad-json replies without json; otherwise replies with 3 findings.
  *   [Triage]*          triage findings (T6.2): first finding must-fix, others should-fix / nit.
+ *
+ * Env:
+ *   FAKE_AGENT_STARTUP_NOISE=1  write a line to stderr on startup and send a usage_update on session/new.
  */
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { Readable, Writable } from "node:stream";
 import * as acp from "@agentclientprotocol/sdk";
+
+const startupNoise = process.env.FAKE_AGENT_STARTUP_NOISE === "1";
+if (startupNoise) {
+  process.stderr.write("fake-agent startup noise\n");
+}
 
 let cancel: (() => void) | null = null;
 
@@ -42,7 +50,16 @@ const app = acp
     agentCapabilities: {},
     agentInfo: { name: "fake-agent", version: "1.0.0" },
   }))
-  .onRequest(acp.methods.agent.session.new, () => ({ sessionId: "fake-session" }))
+  .onRequest(acp.methods.agent.session.new, async ({ client }) => {
+    const sessionId = "fake-session";
+    if (startupNoise) {
+      await client.notify(acp.methods.client.session.update, {
+        sessionId,
+        update: { sessionUpdate: "usage_update", used: 1200, size: 200000 },
+      });
+    }
+    return { sessionId };
+  })
   .onNotification(acp.methods.agent.session.cancel, () => {
     cancel?.();
   })

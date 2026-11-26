@@ -134,6 +134,7 @@ export class AgentSession {
   private seq = 0;
   private permissionSeq = 0;
   private busy = false;
+  private prompted = false;
   private ended = false;
   private stopping: Promise<void> | null = null;
   private acpSessionId = "";
@@ -227,6 +228,10 @@ export class AgentSession {
     return this.busy;
   }
 
+  get hasPrompted(): boolean {
+    return this.prompted;
+  }
+
   /** Listen to new events. Returns a function that stops listening. */
   onEvent(listener: (e: AgentEvent) => void): () => void {
     this.listeners.add(listener);
@@ -247,6 +252,7 @@ export class AgentSession {
     if (this.busy) throw new SessionError("The agent is still working on the last prompt.", 409);
     if (typeof text !== "string" || text.trim() === "") throw new SessionError("Type something to send.", 400);
     this.busy = true;
+    this.prompted = true;
     this.emit({ type: "prompt", text });
     let stopReason: string;
     try {

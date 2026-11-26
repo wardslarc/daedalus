@@ -1,10 +1,13 @@
 import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import { openDb, projects, tasks } from "@daedalus/db";
+import type { AgentEvent, AgentSession } from "@daedalus/providers";
 import { closeServices, initServices } from "./init-services.js";
 import { getServices } from "./services.js";
 import { isE2eTempDataDir, resolveUatDeps } from "./uat-e2e-fakes.js";
@@ -768,6 +771,181 @@ describe("services: DAE_UAT_FAKE guard", () => {
     // Dev reload / second initServices call does not warn again
     initServices({ dataDir: e2eDir, repoRoot: "/srv/daedalus" });
     expect(warnSpy).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("services: kickoff prompt with startup noise", () => {
+  const createdDirs: string[] = [];
+  const tsxCli = createRequire(import.meta.url).resolve("tsx/cli");
+  const fakeAgent = fileURLToPath(new URL("../../../packages/providers/test/fixtures/fake-agent.ts", import.meta.url));
+  let activeServices: ReturnType<typeof initServices> | null = null;
+
+  afterEach(async () => {
+    delete process.env.DAE_PROVIDERS_FILE;
+    delete process.env.FAKE_AGENT_STARTUP_NOISE;
+    await activeServices?.sessions.stopAll();
+    activeServices = null;
+    await closeServices();
+    for (const d of createdDirs.splice(0)) {
+      rmSync(d, { recursive: true, force: true });
+    }
+  });
+
+  function writeFakeProvidersFile(dir: string): string {
+    const path = join(dir, "providers.fake.json");
+    const entry = (id: string, allowedProfiles: string[]) => ({
+      id,
+      kind: "acp",
+      command: process.execPath,
+      args: [tsxCli, fakeAgent],
+      roles: ["lead", "coder", "reviewer", "reader"],
+      allowedProfiles,
+      version: process.versions.node,
+    });
+    writeFileSync(
+      path,
+      JSON.stringify({
+        providers: [
+          entry("claude", ["work", "client", "personal"]),
+          entry("antigravity", ["client", "personal"]),
+        ],
+      }),
+      "utf8",
+    );
+    return path;
+  }
+
+  function waitForSessionEvent(
+    session: AgentSession,
+    match: (events: readonly AgentEvent[]) => boolean,
+    timeoutMs = 15000,
+  ): Promise<void> {
+    if (match(session.backlog())) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        off();
+        reject(
+          new Error(`Timed out waiting for session event; saw ${JSON.stringify(session.backlog().map((e) => e.type))}`),
+        );
+      }, timeoutMs);
+      const off = session.onEvent(() => {
+        if (match(session.backlog())) {
+          clearTimeout(timer);
+          off();
+          resolve();
+        }
+      });
+    });
+  }
+
+  async function setupFakeServices() {
+    const dataDir = mkdtempSync(join(tmpdir(), "svc-kickoff-"));
+    const repo = mkdtempSync(join(tmpdir(), "repo-kickoff-"));
+    createdDirs.push(dataDir, repo);
+    process.env.DAE_PROVIDERS_FILE = writeFakeProvidersFile(dataDir);
+    process.env.FAKE_AGENT_STARTUP_NOISE = "1";
+    const s = initServices({ dataDir, repoRoot: "/srv/daedalus" });
+    activeServices = s;
+    const [p] = s.db
+      .insert(projects)
+      .values({ name: "KickoffProj", localPath: repo, profile: "personal", geminiAllowed: true })
+      .returning()
+      .all();
+    await s.saveIntake(p!.id, {
+      fields: { problem: "Missing kickoff", users: "Devs", constraints: "Local" },
+    });
+    return { s, project: p!, repo };
+  }
+
+  it("startSpecInterview sends kickoff despite startup noise, and only once when called twice", async () => {
+    const { s, project } = await setupFakeServices();
+    const session = await s.sessions.start(project, "claude");
+    await waitForSessionEvent(
+      session,
+      (events) => events.some((e) => e.type === "stderr") && events.some((e) => e.type === "usage"),
+    );
+
+    const first = await s.startSpecInterview(project.id);
+    expect(first.session.id).toBe(session.id);
+    await waitForSessionEvent(session, (events) => events.some((e) => e.type === "turn_end"));
+
+    const prompts = session
+      .backlog()
+      .filter((e): e is Extract<AgentEvent, { type: "prompt" }> => e.type === "prompt");
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]?.text).toMatch(/^\[Spec interview\]/);
+
+    const second = await s.startSpecInterview(project.id);
+    expect(second.session.id).toBe(session.id);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(session.backlog().filter((e) => e.type === "prompt")).toHaveLength(1);
+  });
+
+  it("startMockSession sends kickoff despite startup noise, and only once when called twice", async () => {
+    const { s, project, repo } = await setupFakeServices();
+    writeFileSync(
+      join(repo, "docs", "SPEC.md"),
+      "# Spec\n\n## Overview\n- F\n\n## Verify\n- Passes\n",
+      "utf8",
+    );
+    await s.approveSpec(project.id);
+
+    const session = await s.sessions.start(project, "claude");
+    await waitForSessionEvent(
+      session,
+      (events) => events.some((e) => e.type === "stderr") && events.some((e) => e.type === "usage"),
+    );
+
+    const first = await s.startMockSession(project.id, "claude");
+    expect(first.session.id).toBe(session.id);
+    await waitForSessionEvent(session, (events) => events.some((e) => e.type === "turn_end"));
+
+    const prompts = session
+      .backlog()
+      .filter((e): e is Extract<AgentEvent, { type: "prompt" }> => e.type === "prompt");
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]?.text).toMatch(/^\[Mock build\]/);
+
+    const second = await s.startMockSession(project.id, "claude");
+    expect(second.session.id).toBe(session.id);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(session.backlog().filter((e) => e.type === "prompt")).toHaveLength(1);
+  });
+
+  it("startPlanSession sends kickoff despite startup noise, and only once when called twice", async () => {
+    const { s, project, repo } = await setupFakeServices();
+    writeFileSync(
+      join(repo, "docs", "SPEC.md"),
+      "# Spec\n\n## Overview\n- F\n\n## Verify\n- Passes\n",
+      "utf8",
+    );
+    await s.approveSpec(project.id);
+    writeFileSync(join(repo, "docs", "mock.html"), "<html><body>Mock</body></html>", "utf8");
+    await s.approveMock(project.id, {
+      artifactUrl: "https://claude.site/artifacts/kickoff",
+      approvedBy: "Tester",
+    });
+
+    const session = await s.sessions.start(project, "claude");
+    await waitForSessionEvent(
+      session,
+      (events) => events.some((e) => e.type === "stderr") && events.some((e) => e.type === "usage"),
+    );
+
+    const first = await s.startPlanSession(project.id);
+    expect(first.session.id).toBe(session.id);
+    await waitForSessionEvent(session, (events) => events.some((e) => e.type === "turn_end"));
+
+    const prompts = session
+      .backlog()
+      .filter((e): e is Extract<AgentEvent, { type: "prompt" }> => e.type === "prompt");
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]?.text).toMatch(/^\[Plan generation\]/);
+
+    const second = await s.startPlanSession(project.id);
+    expect(second.session.id).toBe(session.id);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(session.backlog().filter((e) => e.type === "prompt")).toHaveLength(1);
   });
 });
 

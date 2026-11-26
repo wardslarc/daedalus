@@ -7,7 +7,7 @@ import { openDb, projects, tasks as tasksTable, shapingState } from "@daedalus/d
 import { branchExists } from "@daedalus/git";
 import { assertProviderAllowed, effectiveGeminiAllowed, ProfileRuleError, rulesFor, validateProjectSettings } from "@daedalus/core/profiles";
 import { ackGate, addUatItemFromSpec, approveMockDoc, approvePlanDoc, approveSpecDoc, approveTask, beginMockSession, beginPlanSession, beginSpecInterview, closeAllReviews, createProject, decideFinding, discardTask, getReleaseGate, getReview, getShapingState, getUatAppConfig, getUatReplayResults, ImportError, importProject, listFolders, listInReviewTasks, listUatScripts, markUatItem, mergeKit, realGitOps, recoverGateRunsOnStartup, recoverReviewsOnStartup, recoverUatSessionsOnStartup, refreshVerifyStage, resolveUatRecordingPath, retireUatScript, saveIntakeDoc, sendBack, setChecklistItem, setUatAppConfig, startCrossReview, startGateRun, startMilestoneRelease, startScriptRecording, startUatSession, stopAllGateRuns, stopAllUatSessions, stopUatSession, syncPlanTasksToDb, TaskRunner, uatScreenshot, type UatDeps } from "@daedalus/projects";
-import { loadProviders, repoProvidersFile, SessionManager, syncProviders } from "@daedalus/providers";
+import { loadProviders, repoProvidersFile, SessionManager, syncProviders, type AgentSession } from "@daedalus/providers";
 import { SERVICES_KEY, type PipelineStage, type Services, type ServicesHolder } from "./services.js";
 import { toSessionInfo } from "./ws/channel.js";
 import { TerminalManager } from "./terminal.js";
@@ -16,6 +16,14 @@ import { resolveUatDeps } from "./uat-e2e-fakes.js";
 export type ServicesOptions = { dataDir: string; repoRoot: string; port?: number };
 
 const holder = globalThis as ServicesHolder;
+
+/** Send a stage's kickoff prompt once per session, regardless of startup noise in the backlog. */
+function kickoff(session: AgentSession, prompt: string): void {
+  if (!session.hasPrompted && !session.isBusy) {
+    const turn = session.prompt(prompt);
+    turn.catch(() => undefined);
+  }
+}
 
 export function initServices({ dataDir, repoRoot, port }: ServicesOptions): Services {
   const existing = holder[SERVICES_KEY];
@@ -174,10 +182,7 @@ export function initServices({ dataDir, repoRoot, port }: ServicesOptions): Serv
       if (!session) {
         session = await sessions.start(project, "claude");
       }
-      if (session.backlog().length === 0 && !session.isBusy) {
-        const turn = session.prompt(prompt);
-        turn.catch(() => undefined);
-      }
+      kickoff(session, prompt);
       return { session: toSessionInfo(session), prompt, state };
     },
     approveSpec: async (projectId, input) => {
@@ -205,10 +210,7 @@ export function initServices({ dataDir, repoRoot, port }: ServicesOptions): Serv
       if (!session) {
         session = await sessions.start(project, providerId);
       }
-      if (session.backlog().length === 0 && !session.isBusy) {
-        const turn = session.prompt(prompt);
-        turn.catch(() => undefined);
-      }
+      kickoff(session, prompt);
       return { session: toSessionInfo(session), prompt, state };
     },
     approveMock: async (projectId, input) => {
@@ -236,10 +238,7 @@ export function initServices({ dataDir, repoRoot, port }: ServicesOptions): Serv
       if (!session) {
         session = await sessions.start(project, "claude");
       }
-      if (session.backlog().length === 0 && !session.isBusy) {
-        const turn = session.prompt(prompt);
-        turn.catch(() => undefined);
-      }
+      kickoff(session, prompt);
       return { session: toSessionInfo(session), prompt, state };
     },
     approvePlan: async (projectId, input) => {

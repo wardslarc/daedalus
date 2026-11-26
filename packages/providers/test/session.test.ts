@@ -213,6 +213,26 @@ describe("AgentSession", () => {
     await s.stop();
     await expect(s.prompt("echo hi")).rejects.toBeInstanceOf(SessionError);
   });
+
+  it("tracks hasPrompted: false after start, true after one prompt(), and stays true", async () => {
+    const s = await make({ backlogLimit: 5 }).start(project(), "claude");
+    expect(s.hasPrompted).toBe(false);
+
+    const done1 = waitFor(s, (e) => e.type === "turn_end");
+    await s.prompt("echo first");
+    await done1;
+    expect(s.hasPrompted).toBe(true);
+
+    // Even when earlier events are evicted from the bounded backlog, hasPrompted stays true.
+    const done2 = waitFor(s, (e) => e.type === "turn_end");
+    await s.prompt("flood 10");
+    await done2;
+    expect(s.backlog().some((e) => e.type === "prompt")).toBe(false);
+    expect(s.hasPrompted).toBe(true);
+
+    await s.stop();
+    expect(s.hasPrompted).toBe(true);
+  });
 });
 
 describe("PermissionPolicy: read-only", () => {
