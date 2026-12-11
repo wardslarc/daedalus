@@ -6,7 +6,7 @@ import { eq } from "drizzle-orm";
 import { openDb, projects, tasks as tasksTable, shapingState } from "@daedalus/db";
 import { branchExists } from "@daedalus/git";
 import { assertProviderAllowed, effectiveGeminiAllowed, ProfileRuleError, rulesFor, validateProjectSettings } from "@daedalus/core/profiles";
-import { ackGate, addUatItemFromSpec, approveMockDoc, approvePlanDoc, approveSpecDoc, approveTask, beginMockSession, beginPlanSession, beginSpecInterview, closeAllReviews, createProject, decideFinding, discardTask, getReleaseGate, getReview, getShapingState, getUatAppConfig, getUatReplayResults, ImportError, importProject, listFolders, listInReviewTasks, listUatScripts, markUatItem, mergeKit, realGitOps, recoverGateRunsOnStartup, recoverReviewsOnStartup, recoverUatSessionsOnStartup, refreshVerifyStage, resolveUatRecordingPath, retireUatScript, saveIntakeDoc, sendBack, setChecklistItem, setUatAppConfig, startCrossReview, startGateRun, startMilestoneRelease, startScriptRecording, startUatSession, stopAllGateRuns, stopAllUatSessions, stopUatSession, syncPlanTasksToDb, TaskRunner, uatScreenshot, type UatDeps } from "@daedalus/projects";
+import { acceptVisualResult, ackGate, addUatItemFromSpec, approveMockDoc, approvePlanDoc, approveSpecDoc, approveTask, beginMockSession, beginPlanSession, beginSpecInterview, closeAllReviews, confirmApprovedMock, createProject, decideFinding, discardTask, getReleaseGate, getReview, getShapingState, getUatAppConfig, getUatReplayResults, getVisualState, ImportError, importProject, listFolders, listInReviewTasks, listUatScripts, markUatItem, mergeKit, realGitOps, recoverGateRunsOnStartup, recoverReviewsOnStartup, recoverUatSessionsOnStartup, refreshVerifyStage, rejectVisualResult, resolveUatRecordingPath, resolveVisualFilePath, retireUatScript, saveIntakeDoc, sendBack, setChecklistItem, setUatAppConfig, setVisualScreenList, startCrossReview, startGateRun, startMilestoneRelease, startScriptRecording, startUatSession, startVisualRun, stopAllGateRuns, stopAllUatSessions, stopUatSession, syncPlanTasksToDb, TaskRunner, uatScreenshot, type UatDeps } from "@daedalus/projects";
 import { loadProviders, repoProvidersFile, SessionManager, syncProviders, type AgentSession } from "@daedalus/providers";
 import { SERVICES_KEY, type PipelineStage, type Services, type ServicesHolder } from "./services.js";
 import { toSessionInfo } from "./ws/channel.js";
@@ -488,6 +488,43 @@ export function initServices({ dataDir, repoRoot, port }: ServicesOptions): Serv
       const project = db.select().from(projects).where(eq(projects.id, projectId)).get();
       if (!project) throw new ImportError("No such project.", 404);
       return getUatReplayResults(uatDeps, projectId);
+    },
+    getVisualState: async (projectId) => {
+      const project = db.select().from(projects).where(eq(projects.id, projectId)).get();
+      if (!project) throw new ImportError("No such project.", 404);
+      return getVisualState(uatDeps, projectId);
+    },
+    startVisualRun: async (projectId) => {
+      const project = db.select().from(projects).where(eq(projects.id, projectId)).get();
+      if (!project) throw new ImportError("No such project.", 404);
+      const { runId, promise } = await startVisualRun(uatDeps, projectId);
+      promise.catch(() => undefined);
+      return { runId };
+    },
+    acceptVisualResult: async (projectId, resultId, input) => {
+      const project = db.select().from(projects).where(eq(projects.id, projectId)).get();
+      if (!project) throw new ImportError("No such project.", 404);
+      return acceptVisualResult(uatDeps, projectId, resultId, input);
+    },
+    rejectVisualResult: async (projectId, resultId, input) => {
+      const project = db.select().from(projects).where(eq(projects.id, projectId)).get();
+      if (!project) throw new ImportError("No such project.", 404);
+      return rejectVisualResult(uatDeps, projectId, resultId, input);
+    },
+    setVisualScreenList: async (projectId, screens) => {
+      const project = db.select().from(projects).where(eq(projects.id, projectId)).get();
+      if (!project) throw new ImportError("No such project.", 404);
+      return setVisualScreenList(uatDeps, projectId, screens);
+    },
+    confirmApprovedMock: async (projectId, input) => {
+      const project = db.select().from(projects).where(eq(projects.id, projectId)).get();
+      if (!project) throw new ImportError("No such project.", 404);
+      return confirmApprovedMock(uatDeps, projectId, input);
+    },
+    resolveVisualFilePath: (projectId, nameParts) => {
+      const project = db.select().from(projects).where(eq(projects.id, projectId)).get();
+      if (!project) throw new ImportError("No such project.", 404);
+      return resolveVisualFilePath({ db, dataDir }, projectId, nameParts);
     },
   };
   holder[SERVICES_KEY] = services;

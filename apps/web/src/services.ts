@@ -5,8 +5,8 @@
  * handlers reach them through this object on globalThis (Symbol.for key, so it also
  * survives Next's dev reloads).
  */
-import type { DaedalusDb, gateFindings, projects, tasks, uatAppConfig, uatItems, uatMarks, uatReplayRuns, uatScripts, uatSessions } from "@daedalus/db";
-import type { ApproveMockInput, ApprovePlanInput, ApproveSpecInput, BrowseResult, CreateInput, createProject, ImportInput, importProject, MarkUatItemInput, mergeKit, MilestoneState, MockApproval, ParsedMilestone, PipelineTask, ReleaseGateData, ReviewData, RunTaskResult, SaveIntakeInput, ShapingState, StartMilestoneInput, StartRecordingTarget, TaskRunner, UatDeps, UatRecordingState, UatReplayResultItem, UatScriptInfo } from "@daedalus/projects";
+import type { DaedalusDb, gateFindings, projects, tasks, uatAppConfig, uatItems, uatMarks, uatReplayRuns, uatScripts, uatSessions, visualReferences } from "@daedalus/db";
+import type { AcceptVisualResultInput, ApprovedMockInfo, ApproveMockInput, ApprovePlanInput, ApproveSpecInput, BrowseResult, ConfirmApprovedMockInput, CreateInput, createProject, ImportInput, importProject, MarkUatItemInput, mergeKit, MilestoneState, MockApproval, ParsedMilestone, PipelineTask, RejectVisualResultInput, ReleaseGateData, ReviewData, RunTaskResult, SaveIntakeInput, ShapingState, StartMilestoneInput, StartRecordingTarget, TaskRunner, UatDeps, UatRecordingState, UatReplayResultItem, UatScriptInfo, VisualGateData, VisualResultItem, VisualScreen, VisualScreenInput } from "@daedalus/projects";
 import type { ProfileRules } from "@daedalus/core/profiles";
 import type { TaskStatus } from "@daedalus/core/task-state";
 import type { ProviderEntry, SessionManager } from "@daedalus/providers";
@@ -193,6 +193,35 @@ export type Services = SessionServices & {
     runs: Array<typeof uatReplayRuns.$inferSelect>;
     results: UatReplayResultItem[];
   }>;
+  /** Get visual diff state for the active release (T6.6). */
+  getVisualState(projectId: number): Promise<VisualGateData>;
+  /** Start a visual diff run ("Run again") inside an active UAT session (T6.6). */
+  startVisualRun(projectId: number): Promise<{ runId: number }>;
+  /** Accept a visual diff result and update its reference PNG (T6.6). */
+  acceptVisualResult(
+    projectId: number,
+    resultId: number,
+    input: AcceptVisualResultInput,
+  ): Promise<{ result: VisualResultItem; reference: typeof visualReferences.$inferSelect }>;
+  /** Reject a visual diff result and log a blocking gate finding (T6.6). */
+  rejectVisualResult(
+    projectId: number,
+    resultId: number,
+    input: RejectVisualResultInput,
+  ): Promise<{
+    result: VisualResultItem;
+    finding: typeof gateFindings.$inferSelect;
+    task?: typeof tasks.$inferSelect;
+  }>;
+  /** Save the owner-typed fallback visual screen list (T6.6). */
+  setVisualScreenList(projectId: number, screens: VisualScreenInput[]): Promise<VisualScreen[]>;
+  /** Confirm the release head docs/mock.html for pre-T6.6 milestones (T6.6). */
+  confirmApprovedMock(projectId: number, input: ConfirmApprovedMockInput): Promise<ApprovedMockInfo>;
+  /** Resolve a visual PNG file path inside <dataDir>/visual/<projectId>/ (T6.6). */
+  resolveVisualFilePath(
+    projectId: number,
+    nameParts: string[],
+  ): { path: string; contentType: string };
 };
 
 export type SessionServices = {

@@ -7,7 +7,14 @@ import { lstatSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname } from "node:path";
 import type { DaedalusDb } from "@daedalus/db";
-import type { UatBrowserPage, UatDeps } from "@daedalus/projects";
+import {
+  createSolidPng,
+  validateMockMarkers,
+  type RawMockMarker,
+  type UatBrowserPage,
+  type UatDeps,
+  type VisualCaptureItem,
+} from "@daedalus/projects";
 
 const E2E_DATA_DIR_PREFIX = "dae-e2e-";
 
@@ -86,7 +93,53 @@ export function createE2eFakeUatDeps(db: DaedalusDb, dataDir: string): UatDeps {
         results,
       };
     },
+    visualCapturer: {
+      readMockMarkers: async (html: string) => extractFakeMarkers(html),
+      captureMock: async (html, fallbackScreens) => {
+        const raw = extractFakeMarkers(html);
+        const mockPng = createSolidPng(40, 40, [0, 100, 220, 255]);
+        if (raw.length > 0) {
+          const screens = validateMockMarkers(raw);
+          const captures = new Map<string, VisualCaptureItem>();
+          for (const s of screens) {
+            captures.set(s.name, { screenName: s.name, png: mockPng });
+          }
+          return { screenSource: "markers", screens, captures };
+        }
+        if (fallbackScreens.length === 0) {
+          return { screenSource: "none", screens: [], captures: new Map() };
+        }
+        const captures = new Map<string, VisualCaptureItem>();
+        for (const s of fallbackScreens) {
+          captures.set(s.name, { screenName: s.name, png: mockPng });
+        }
+        return { screenSource: "list", screens: fallbackScreens, captures };
+      },
+      captureApp: async (_origin, screens) => {
+        const appPng = createSolidPng(40, 40, [220, 60, 60, 255]);
+        const captures = new Map<string, VisualCaptureItem>();
+        for (const s of screens) {
+          captures.set(s.name, { screenName: s.name, png: appPng });
+        }
+        return captures;
+      },
+    },
   };
+}
+
+function extractFakeMarkers(html: string): RawMockMarker[] {
+  const out: RawMockMarker[] = [];
+  const tagRe = /<[^>]*\bdata-screen\s*=[^>]*>/gi;
+  for (const m of html.matchAll(tagRe)) {
+    const tag = m[0];
+    const nameMatch = /\bdata-screen\s*=\s*["']([^"']*)["']/i.exec(tag);
+    const pathMatch = /\bdata-app-path\s*=\s*["']([^"']*)["']/i.exec(tag);
+    out.push({
+      name: nameMatch ? (nameMatch[1] ?? null) : null,
+      appPath: pathMatch ? (pathMatch[1] ?? null) : null,
+    });
+  }
+  return out;
 }
 
 /**

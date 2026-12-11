@@ -15,6 +15,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { chromium, type Page } from "playwright";
 import {
+  approvedMocks,
   gateFindings,
   gateRuns,
   openDb,
@@ -25,9 +26,11 @@ import {
   uatMarks,
   uatReplayRuns,
   uatScripts,
+  visualRuns,
   type DaedalusDb,
 } from "@daedalus/db";
 import {
+  createSolidPng,
   defaultUatReplayRunner,
   getReleaseGate,
   getUatReplayResults,
@@ -52,6 +55,7 @@ import {
   type UatProcessRunner,
   type UatReplayRunner,
   type UatUrlProbe,
+  type VisualCapturer,
 } from "../src/index.js";
 
 const git = (cwd: string, ...args: string[]) =>
@@ -77,6 +81,7 @@ function makeFakeSessionDeps(
     replayRunner?: UatReplayRunner;
     processRunner?: UatProcessRunner;
     browserLauncher?: UatBrowserLauncher;
+    visualCapturer?: VisualCapturer;
   },
 ) {
   const processRunner: UatProcessRunner =
@@ -115,6 +120,7 @@ function makeFakeSessionDeps(
     browserLauncher,
     codegenRunner: overrides?.codegenRunner,
     replayRunner: overrides?.replayRunner,
+    visualCapturer: overrides?.visualCapturer,
   };
 }
 
@@ -672,7 +678,41 @@ describe("Saved UAT scripts and replay (T6.5, ADR 0024)", () => {
       .where(eq(shapingState.projectId, projectRow.id))
       .run();
 
-    // Seed clean gate_runs and checklist ticks so only UAT replay decides Ship
+    // Seed clean gate_runs, approved mock / visual run, and checklist ticks so only UAT replay decides Ship
+    const v11MockHtml = "<div data-screen='home' data-app-path='/'>Home</div>";
+    const v11MockSha = sha256(v11MockHtml);
+    db.insert(approvedMocks)
+      .values({
+        projectId: projectRow.id,
+        releaseVersion: "v1.1",
+        html: v11MockHtml,
+        sha256: v11MockSha,
+        source: "start-milestone",
+      })
+      .run();
+    db.insert(visualRuns)
+      .values({
+        projectId: projectRow.id,
+        releaseVersion: "v1.1",
+        headSha: headShaV11,
+        mockSha256: v11MockSha,
+        screenSource: "markers",
+        status: "done",
+        startedAt: new Date().toISOString(),
+        finishedAt: new Date().toISOString(),
+      })
+      .run();
+    const okPng = createSolidPng(16, 16, [10, 20, 30, 255]);
+    const okVisualCapturer: VisualCapturer = {
+      readMockMarkers: async () => [{ name: "home", appPath: "/" }],
+      captureMock: async () => ({
+        screenSource: "markers",
+        screens: [{ name: "home", appPath: "/", mockAnchor: null }],
+        captures: new Map([["home", { screenName: "home", png: okPng }]]),
+      }),
+      captureApp: async () => new Map([["home", { screenName: "home", png: okPng }]]),
+    };
+
     db.insert(gateRuns)
       .values({
         projectId: projectRow.id,
@@ -745,6 +785,7 @@ describe("Saved UAT scripts and replay (T6.5, ADR 0024)", () => {
           },
         ],
       }),
+      visualCapturer: okVisualCapturer,
     });
 
     await startUatSession(depsFail, projectRow.id);
@@ -781,6 +822,7 @@ describe("Saved UAT scripts and replay (T6.5, ADR 0024)", () => {
         status: "passed",
         results: [{ scriptId: oldScript!.id, status: "passed" }],
       }),
+      visualCapturer: okVisualCapturer,
     });
     await startUatSession(depsPass, projectRow.id);
     await stopUatSession(depsPass, projectRow.id);

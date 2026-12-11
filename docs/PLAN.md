@@ -230,7 +230,7 @@ Status changes go through the T5.2 state machine; review and gate records are se
   Accepting a UAT item saves its recording as a Playwright codegen script in the project. Every later release
   replays all saved scripts before manual UAT; a failing script blocks Ship and becomes a fix task.
   check: e2e — an accepted item's script is saved and replayed on the next release; a broken script blocks the gate
-- [ ] **T6.6 Visual diff against the approved mock** `[gemini]` — [[SPEC#Release gate]]
+- [x] **T6.6 Visual diff against the approved mock** `[gemini]` — [[SPEC#Release gate]]
   Each screen is compared with the approved mock's screenshots; the owner accepts (reference updated) or
   rejects (fix task) every difference.
   check: unit + e2e tests — a changed screen shows a difference; accept updates the reference; reject adds a fix task

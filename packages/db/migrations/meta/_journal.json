@@ -85,6 +85,13 @@
       "when": 1795596700666,
       "tag": "0011_silent_warpath",
       "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "6",
+      "when": 1795656046084,
+      "tag": "0012_known_callisto",
+      "breakpoints": true
     }
   ]
 }

@@ -41,9 +41,10 @@ describe("Milestone freeze and ADR 0018 rules", () => {
       "# Spec\n## Overview\nTest overview\n## Verify\nVerify criteria\n",
       "utf8",
     );
+    const mockContent = "<!DOCTYPE html><html><body>Mock</body></html>";
     writeFileSync(
       join(testDir, "docs", "mock.html"),
-      "<!DOCTYPE html><html><body>Mock</body></html>",
+      mockContent,
       "utf8",
     );
     const planContent = `# Plan
@@ -68,6 +69,7 @@ Done when: It works.
         mockApprovedAt: new Date().toISOString(),
         mockArtifactUrl: "https://example.com/mock",
         mockApprovedBy: "Tester",
+        mockApprovedSha256: createHash("sha256").update(mockContent, "utf8").digest("hex"),
         planApprovedAt: new Date().toISOString(),
         planApprovedSha256: createHash("sha256").update(planContent, "utf8").digest("hex"),
       })

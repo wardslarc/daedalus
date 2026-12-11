@@ -145,11 +145,15 @@ Done when: User can login successfully
     writeFileSync(join(docsDir, "PLAN.md"), initialPlanContent);
     const planSha = createHash("sha256").update(initialPlanContent, "utf8").digest("hex");
 
+    const mockSha = createHash("sha256")
+      .update("<!DOCTYPE html><html><body>Mock</body></html>", "utf8")
+      .digest("hex");
     // Reset shaping state to allow startMilestoneRelease for M2
     db.update(shapingState)
       .set({
         specApprovedAt: new Date().toISOString(),
         mockApprovedAt: new Date().toISOString(),
+        mockApprovedSha256: mockSha,
         mockArtifactUrl: "http://example.com/mock",
         mockApprovedBy: "Owner",
         planApprovedAt: new Date().toISOString(),
@@ -218,10 +222,14 @@ Done when: ${longItem}
     writeFileSync(join(docsDir, "PLAN.md"), longPlan);
     const planSha = createHash("sha256").update(longPlan, "utf8").digest("hex");
 
+    const mockSha = createHash("sha256")
+      .update("<html><body>Mock</body></html>", "utf8")
+      .digest("hex");
     db.update(shapingState)
       .set({
         specApprovedAt: new Date().toISOString(),
         mockApprovedAt: new Date().toISOString(),
+        mockApprovedSha256: mockSha,
         mockArtifactUrl: "http://example.com/mock",
         mockApprovedBy: "Owner",
         planApprovedAt: new Date().toISOString(),
@@ -266,10 +274,14 @@ Done when: First done item
     writeFileSync(join(docsDir, "PLAN.md"), validPlan);
     const planSha = createHash("sha256").update(validPlan, "utf8").digest("hex");
 
+    const mockSha = createHash("sha256")
+      .update("<html><body>Mock</body></html>", "utf8")
+      .digest("hex");
     db.update(shapingState)
       .set({
         specApprovedAt: new Date().toISOString(),
         mockApprovedAt: new Date().toISOString(),
+        mockApprovedSha256: mockSha,
         mockArtifactUrl: "http://example.com/mock",
         mockApprovedBy: "Owner",
         planApprovedAt: new Date().toISOString(),

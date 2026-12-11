@@ -62,6 +62,7 @@ type ProjectChatData = {
     exists: boolean;
     content: string | null;
     approved: boolean;
+    approvedSha256?: string | null;
     approval: {
       artifactUrl: string;
       approvedBy: string;
@@ -1194,9 +1195,16 @@ export default function ProjectChatPage() {
                 </div>
               )}
 
-              {/* Read-only view when Mock is already approved and reopened */}
+              {/* Read-only view when Mock is already approved and not reopened */}
               {data.mock.approved && !isEditingMock ? (
                 <div className="intake-readonly-grid">
+                  {!data.mock.approvedSha256 && (
+                    <div className="form-error" role="status">
+                      Approve the mock again: it was approved before Daedalus recorded which version
+                      you approved. Click &ldquo;Reopen mock&rdquo; above to re-approve before
+                      starting a milestone.
+                    </div>
+                  )}
                   <div className="mock-approval-summary">
                     <div className="intake-readonly-item">
                       <span className="intake-readonly-key">Published Claude artifact link</span>

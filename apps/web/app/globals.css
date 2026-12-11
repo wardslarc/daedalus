@@ -4030,6 +4030,67 @@ dialog.modal-dialog::backdrop {
   gap: 10px;
 }
 
+/* Visual Diff Section (T6.6, ADR 0025) */
+.visual-screens-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.visual-screen-row {
+  display: grid;
+  grid-template-columns: 1fr 1.2fr 1fr auto;
+  gap: 8px;
+  align-items: center;
+}
+
+.visual-results-list {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.visual-result-card {
+  background-color: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.visual-images-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+@media (max-width: 900px) {
+  .visual-images-grid {
+    grid-template-columns: 1fr;
+  }
+  .visual-screen-row {
+    grid-template-columns: 1fr;
+  }
+}
+
+.visual-image-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.visual-image-frame {
+  width: 100%;
+  height: auto;
+  max-height: 360px;
+  object-fit: contain;
+  background-color: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
 
 
 

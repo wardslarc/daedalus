@@ -17,7 +17,7 @@ import {
 import { join, sep } from "node:path";
 import { eq } from "drizzle-orm";
 import type { DaedalusDb } from "@daedalus/db";
-import { shapingState, tasks, uatItems } from "@daedalus/db";
+import { approvedMocks, shapingState, tasks, uatItems } from "@daedalus/db";
 import { assertProviderAllowed, effectiveGeminiAllowed, rulesFor, type ProjectLike } from "@daedalus/core/profiles";
 import { branchExists as gitBranchExists, createBranch as gitCreateBranch } from "@daedalus/git";
 import { findDuplicateTaskCode, parsePlanMarkdown } from "./pipeline.js";
@@ -92,6 +92,7 @@ export type ShapingState = {
     exists: boolean;
     content: string | null;
     approved: boolean;
+    approvedSha256?: string | null;
     approval: MockApproval | null;
     allowedProviders: ("claude" | "antigravity")[];
   };
@@ -569,6 +570,7 @@ export function getShapingState(
       exists: mockDoc.exists,
       content: mockDoc.exists ? mockDoc.content : null,
       approved: mockApproved,
+      approvedSha256: mockApproved ? (row?.mockApprovedSha256 ?? null) : null,
       approval: mockApproval,
       allowedProviders,
     },
@@ -645,6 +647,7 @@ export function beginSpecInterview(
     mockArtifactUrl: null,
     mockApprovedBy: null,
     mockApprovedAt: null,
+    mockApprovedSha256: null,
     planApprovedAt: null,
     planApprovedSha256: null,
   });
@@ -714,6 +717,11 @@ export function buildMockPrompt(projectName: string, specContent: string): strin
     "Create or update docs/mock.html in the project root as a complete, self-contained, clickable HTML mock with inline styling and interaction.",
     "Keep it self-contained in docs/mock.html so it can be previewed directly and published as an artifact.",
     "",
+    "Mark every view in docs/mock.html so visual diff can capture each screen:",
+    '- Give every view element `data-screen="<name>"` (lowercase `a-z0-9-`, 1-60 chars, unique across the mock).',
+    '- Give the same element `data-app-path="<path>"` (starts with a single `/`, no scheme, no `//`, no `\\`, <= 300 chars; query string allowed).',
+    "- Every view must be marked with both attributes.",
+    "",
     "--- docs/SPEC.md ---",
     specContent.trim(),
   ].join("\n");
@@ -751,6 +759,7 @@ export function beginMockSession(
     mockArtifactUrl: null,
     mockApprovedBy: null,
     mockApprovedAt: null,
+    mockApprovedSha256: null,
     mockProviderId: providerId,
     planApprovedAt: null,
     planApprovedSha256: null,
@@ -810,6 +819,7 @@ export function approveMockDoc(
   }
 
   const approvedAt = new Date().toISOString();
+  const mockApprovedSha256 = createHash("sha256").update(mockDoc.content, "utf8").digest("hex");
   const approval: MockApproval = {
     artifactUrl: rawUrl,
     approvedBy,
@@ -821,6 +831,7 @@ export function approveMockDoc(
     mockArtifactUrl: rawUrl,
     mockApprovedBy: approvedBy,
     mockApprovedAt: approvedAt,
+    mockApprovedSha256,
   });
 
   const state = getShapingState(db, projectId, localPath, project);
@@ -1036,6 +1047,23 @@ export async function startMilestoneRelease(
     throw new ShapingError("docs/PLAN.md changed since you approved it; approve it again", 409);
   }
 
+  // 2b. Hash docs/mock.html and refuse if it differs or stored hash is missing (ADR 0025).
+  // Use the bytes we hashed for freezing into approved_mocks, not a second read.
+  const mockDoc = readShapingDoc(localPath, SHAPING_DOCS.mock);
+  if (!mockDoc.exists || mockDoc.content === null) {
+    throw new ShapingError("mock.html changed since you approved it", 409);
+  }
+  const currentMockSha256 = createHash("sha256").update(mockDoc.content, "utf8").digest("hex");
+  if (!shapingRow?.mockApprovedSha256) {
+    throw new ShapingError(
+      "Approve the mock again: it was approved before Daedalus recorded which version you approved.",
+      409,
+    );
+  }
+  if (currentMockSha256 !== shapingRow.mockApprovedSha256) {
+    throw new ShapingError("mock.html changed since you approved it", 409);
+  }
+
   const parsed = parsePlanMarkdown(planDoc.content);
 
   const version = normalizeReleaseVersion(input?.version);
@@ -1133,6 +1161,19 @@ export async function startMilestoneRelease(
         })
         .run();
     }
+
+    tx.insert(approvedMocks)
+      .values({
+        projectId,
+        releaseVersion: version,
+        html: mockDoc.content!,
+        sha256: currentMockSha256,
+        source: "start-milestone",
+        confirmedBy: shapingRow.mockApprovedBy ?? null,
+        confirmedAt: milestone.startedAt,
+        createdAt: milestone.startedAt,
+      })
+      .run();
 
     let pos = 1;
     for (const itemText of doneWhen) {

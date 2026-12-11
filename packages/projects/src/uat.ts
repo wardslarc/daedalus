@@ -47,6 +47,13 @@ import {
   type UatReplayState,
   type UatScriptInfo,
 } from "./uat-scripts.js";
+import {
+  cleanupVisualOnSessionStop,
+  recoverVisualRunsOnStartup,
+  runSessionVisualDiff,
+  stopAllVisualRuns,
+  type VisualCapturer,
+} from "./visual.js";
 import type { Browser, BrowserContext, Page } from "playwright";
 
 export class UatError extends Error {
@@ -105,6 +112,7 @@ export type UatDeps = {
   browserLauncher?: UatBrowserLauncher;
   codegenRunner?: UatCodegenRunner;
   replayRunner?: UatReplayRunner;
+  visualCapturer?: VisualCapturer;
   daedalusPort?: number;
 };
 
@@ -182,6 +190,7 @@ export type ActiveUatSession = {
   killApp: () => void;
   killReplay?: () => void;
   killCodegen?: () => void;
+  killVisual?: () => void;
   replayFinished: boolean;
   browserInstance: UatBrowserInstance | null;
   cancelled?: boolean;
@@ -210,6 +219,16 @@ export function setActiveSessionCodegenKill(
   const active = activeUatSessions.get(projectId);
   if (active) {
     active.killCodegen = killFn;
+  }
+}
+
+export function setActiveSessionVisualKill(
+  projectId: number,
+  killFn: (() => void) | undefined,
+): void {
+  const active = activeUatSessions.get(projectId);
+  if (active) {
+    active.killVisual = killFn;
   }
 }
 
@@ -755,6 +774,14 @@ export async function startUatSession(
       }
       placeholder.killReplay = undefined;
     }
+    if (placeholder.killVisual) {
+      try {
+        placeholder.killVisual();
+      } catch {
+        // ignore
+      }
+      placeholder.killVisual = undefined;
+    }
     if (browserInstance) {
       try {
         await browserInstance.context.close();
@@ -849,6 +876,23 @@ export async function startUatSession(
       sessionFolder,
       onKillRegister: (killFn) => {
         placeholder.killReplay = killFn;
+      },
+      isCancelled: () => Boolean(placeholder.cancelled),
+    });
+
+    if (placeholder.cancelled) {
+      throw new UatError("Session stopped during startup", 400);
+    }
+
+    // 3c. Run automatic visual diff against the approved mock after replay finishes (T6.6, ADR 0025)
+    await runSessionVisualDiff(deps, {
+      projectId,
+      sessionId,
+      releaseVersion,
+      headSha,
+      appUrl: config.appUrl,
+      onKillRegister: (killFn) => {
+        placeholder.killVisual = killFn;
       },
       isCancelled: () => Boolean(placeholder.cancelled),
     });
@@ -974,7 +1018,17 @@ export async function stopUatSession(
       active.killReplay = undefined;
     }
 
+    if (active.killVisual) {
+      try {
+        active.killVisual();
+      } catch {
+        // ignore
+      }
+      active.killVisual = undefined;
+    }
+
     cleanupScriptsOnSessionStop(deps.db, projectId, active.sessionId);
+    cleanupVisualOnSessionStop(deps.db, projectId, active.sessionId);
 
     if (active.browserInstance) {
       try {
@@ -1049,6 +1103,7 @@ export async function stopUatSession(
   }
 
   cleanupScriptsOnSessionStop(deps.db, projectId, dbRunning.id);
+  cleanupVisualOnSessionStop(deps.db, projectId, dbRunning.id);
 
   const worktreeDir = join(deps.dataDir, "worktrees", `uat-${projectId}-${dbRunning.id}`);
   if (existsSync(worktreeDir)) {
@@ -1081,6 +1136,7 @@ export async function stopAllUatSessions(
 ): Promise<void> {
   const now = new Date().toISOString();
   stopAllScriptProcesses(db);
+  await stopAllVisualRuns(db);
 
   for (const [, active] of activeUatSessions) {
     active.cancelled = true;
@@ -1099,6 +1155,14 @@ export async function stopAllUatSessions(
         // ignore
       }
       active.killReplay = undefined;
+    }
+    if (active.killVisual) {
+      try {
+        active.killVisual();
+      } catch {
+        // ignore
+      }
+      active.killVisual = undefined;
     }
     if (active.browserInstance) {
       try {
@@ -1172,6 +1236,7 @@ export function recoverUatSessionsOnStartup(
 ): void {
   const now = new Date().toISOString();
   recoverScriptsOnStartup(db);
+  recoverVisualRunsOnStartup(db);
   const openSessions = db
     .select()
     .from(uatSessions)

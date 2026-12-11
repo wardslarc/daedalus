@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
 import {
+  approvedMocks,
   gateFindings,
   gateRuns,
   openDb,
@@ -15,6 +16,7 @@ import {
   securityTests,
   shapingState,
   tasks,
+  visualRuns,
   type DaedalusDb,
   type GateRunChecks,
 } from "@daedalus/db";
@@ -1136,6 +1138,29 @@ Done when: all tasks pass.
     for (const item of items) {
       await setChecklistItem(db, projectRow.id, item.id, true);
     }
+
+    const headShaForVisual = git(repoDir, "rev-parse", "daedalus/release-v1.0");
+    db.insert(approvedMocks)
+      .values({
+        projectId: projectRow.id,
+        releaseVersion: "v1.0",
+        html: "<!DOCTYPE html><html><body>Mock</body></html>",
+        sha256: "0".repeat(64),
+        source: "start-milestone",
+      })
+      .run();
+    db.insert(visualRuns)
+      .values({
+        projectId: projectRow.id,
+        releaseVersion: "v1.0",
+        headSha: headShaForVisual,
+        mockSha256: "0".repeat(64),
+        screenSource: "markers",
+        status: "done",
+        startedAt: new Date().toISOString(),
+        finishedAt: new Date().toISOString(),
+      })
+      .run();
 
     const gatePassing = await getReleaseGate(db, projectRow);
     expect(gatePassing.status).toBe("pass");

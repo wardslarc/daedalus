@@ -3,6 +3,7 @@ import {
   check,
   foreignKey,
   integer,
+  real,
   sqliteTable,
   text,
   unique,
@@ -239,6 +240,7 @@ export const shapingState = sqliteTable("shaping_state", {
   mockArtifactUrl: text("mock_artifact_url"),
   mockApprovedBy: text("mock_approved_by"),
   mockApprovedAt: text("mock_approved_at"),
+  mockApprovedSha256: text("mock_approved_sha256"),
   planApprovedAt: text("plan_approved_at"),
   planApprovedSha256: text("plan_approved_sha256"),
   activeMilestoneVersion: text("active_milestone_version"),
@@ -265,6 +267,7 @@ export type GateRunChecks = {
   securityTests?: GateCheckResult;
   checklist?: GateCheckResult;
   uat?: GateCheckResult;
+  visual?: GateCheckResult;
 };
 
 export const gateRuns = sqliteTable(
@@ -302,7 +305,7 @@ export const gateFindings = sqliteTable(
       .references(() => projects.id, { onDelete: "cascade" }),
     releaseVersion: text("release_version").notNull(),
     check: text("check", {
-      enum: ["secrets", "dependencies", "security-tests", "uat"],
+      enum: ["secrets", "dependencies", "security-tests", "uat", "visual"],
     }).notNull(),
     fingerprint: text("fingerprint").notNull(),
     severity: text("severity", {
@@ -334,7 +337,7 @@ export const gateFindings = sqliteTable(
   (table) => [
     check(
       "gate_findings_check_check",
-      sql`${table.check} in ('secrets', 'dependencies', 'security-tests', 'uat')`,
+      sql`${table.check} in ('secrets', 'dependencies', 'security-tests', 'uat', 'visual')`,
     ),
     check(
       "gate_findings_severity_check",
@@ -595,6 +598,184 @@ export const uatReplayResults = sqliteTable(
     check(
       "uat_replay_results_status_check",
       sql`${table.status} in ('passed', 'failed', 'error')`,
+    ),
+  ],
+);
+
+export const approvedMocks = sqliteTable(
+  "approved_mocks",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    projectId: integer("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "cascade" }),
+    releaseVersion: text("release_version").notNull(),
+    html: text("html").notNull(),
+    sha256: text("sha256").notNull(),
+    source: text("source", { enum: ["start-milestone", "owner-confirmed"] }).notNull(),
+    confirmedBy: text("confirmed_by"),
+    confirmedAt: text("confirmed_at")
+      .notNull()
+      .default(sql`(CURRENT_TIMESTAMP)`),
+    createdAt: text("created_at")
+      .notNull()
+      .default(sql`(CURRENT_TIMESTAMP)`),
+  },
+  (table) => [
+    check(
+      "approved_mocks_source_check",
+      sql`${table.source} in ('start-milestone', 'owner-confirmed')`,
+    ),
+    unique("approved_mocks_project_id_release_version_unique").on(
+      table.projectId,
+      table.releaseVersion,
+    ),
+  ],
+);
+
+export const visualScreenLists = sqliteTable(
+  "visual_screen_lists",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    projectId: integer("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "cascade" }),
+    releaseVersion: text("release_version").notNull(),
+    position: integer("position").notNull(),
+    name: text("name").notNull(),
+    appPath: text("app_path").notNull(),
+    mockAnchor: text("mock_anchor"),
+    createdAt: text("created_at")
+      .notNull()
+      .default(sql`(CURRENT_TIMESTAMP)`),
+  },
+  (table) => [
+    unique("visual_screen_lists_project_release_name_unique").on(
+      table.projectId,
+      table.releaseVersion,
+      table.name,
+    ),
+  ],
+);
+
+export const visualReferences = sqliteTable(
+  "visual_references",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    projectId: integer("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "cascade" }),
+    screenName: text("screen_name").notNull(),
+    pngSha256: text("png_sha256").notNull(),
+    path: text("path").notNull(),
+    source: text("source", { enum: ["mock", "accepted"] }).notNull(),
+    releaseVersion: text("release_version").notNull(),
+    mockSha256: text("mock_sha256").notNull(),
+    decidedBy: text("decided_by"),
+    decidedAt: text("decided_at"),
+    note: text("note"),
+    createdAt: text("created_at")
+      .notNull()
+      .default(sql`(CURRENT_TIMESTAMP)`),
+    updatedAt: text("updated_at")
+      .notNull()
+      .default(sql`(CURRENT_TIMESTAMP)`),
+  },
+  (table) => [
+    check(
+      "visual_references_source_check",
+      sql`${table.source} in ('mock', 'accepted')`,
+    ),
+    unique("visual_references_project_id_screen_name_unique").on(
+      table.projectId,
+      table.screenName,
+    ),
+  ],
+);
+
+export const visualRuns = sqliteTable(
+  "visual_runs",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    projectId: integer("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "cascade" }),
+    sessionId: text("session_id").references(() => uatSessions.id, {
+      onDelete: "set null",
+    }),
+    releaseVersion: text("release_version").notNull(),
+    headSha: text("head_sha").notNull(),
+    mockSha256: text("mock_sha256").notNull(),
+    screenSource: text("screen_source", { enum: ["markers", "list", "none"] })
+      .notNull()
+      .default("none"),
+    status: text("status", { enum: ["running", "done", "error"] }).notNull(),
+    error: text("error"),
+    startedAt: text("started_at")
+      .notNull()
+      .default(sql`(CURRENT_TIMESTAMP)`),
+    finishedAt: text("finished_at"),
+  },
+  (table) => [
+    check(
+      "visual_runs_status_check",
+      sql`${table.status} in ('running', 'done', 'error')`,
+    ),
+    check(
+      "visual_runs_screen_source_check",
+      sql`${table.screenSource} in ('markers', 'list', 'none')`,
+    ),
+    uniqueIndex("visual_runs_running_project_unique")
+      .on(table.projectId)
+      .where(sql`${table.status} = 'running'`),
+  ],
+);
+
+export const visualResults = sqliteTable(
+  "visual_results",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    runId: integer("run_id")
+      .notNull()
+      .references(() => visualRuns.id, { onDelete: "cascade" }),
+    projectId: integer("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "cascade" }),
+    screenName: text("screen_name").notNull(),
+    appPath: text("app_path").notNull(),
+    status: text("status", { enum: ["same", "different", "error"] }).notNull(),
+    diffRatio: real("diff_ratio"),
+    referencePath: text("reference_path"),
+    currentPath: text("current_path"),
+    diffPath: text("diff_path"),
+    currentSha256: text("current_sha256"),
+    error: text("error"),
+    decision: text("decision", { enum: ["accepted", "rejected"] }),
+    decisionNote: text("decision_note"),
+    decidedBy: text("decided_by"),
+    decidedAt: text("decided_at"),
+    fixTaskId: integer("fix_task_id").references(() => tasks.id, {
+      onDelete: "set null",
+    }),
+    findingId: integer("finding_id").references(() => gateFindings.id, {
+      onDelete: "set null",
+    }),
+    createdAt: text("created_at")
+      .notNull()
+      .default(sql`(CURRENT_TIMESTAMP)`),
+  },
+  (table) => [
+    check(
+      "visual_results_status_check",
+      sql`${table.status} in ('same', 'different', 'error')`,
+    ),
+    check(
+      "visual_results_decision_check",
+      sql`${table.decision} is null or ${table.decision} in ('accepted', 'rejected')`,
+    ),
+    unique("visual_results_run_id_screen_name_unique").on(
+      table.runId,
+      table.screenName,
     ),
   ],
 );

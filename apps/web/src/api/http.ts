@@ -58,6 +58,7 @@ export function toErrorResponse(err: unknown): Response {
       e.name === "ReviewError" ||
       e.name === "ReleaseGateError" ||
       e.name === "UatError" ||
+      e.name === "VisualError" ||
       e.name === "CheckExecError") &&
     typeof e.status === "number"
   ) {

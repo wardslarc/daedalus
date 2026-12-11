@@ -41,6 +41,7 @@ import {
   scanPatchAddedLinesForDetailedSecrets,
 } from "./review.js";
 import { getUatState, type UatGateData } from "./uat.js";
+import { getVisualState, type VisualGateData } from "./visual.js";
 
 export class ReleaseGateError extends Error {
   override name = "ReleaseGateError";
@@ -75,6 +76,7 @@ export type ReleaseGateData = {
   checklist: Array<{ id: string; label: string; ticked: boolean }>;
   milestoneTasksSummary?: { done: number; total: number; milestoneCode: string | null };
   uat: UatGateData;
+  visual: VisualGateData;
 };
 
 export type AuditRunner = (
@@ -669,6 +671,10 @@ export async function getReleaseGate(
     { db, dataDir, execGit: options?.execGit },
     project.id,
   );
+  const visual = await getVisualState(
+    { db, dataDir, execGit: options?.execGit },
+    project.id,
+  );
 
   // Determine gate status
   let status: ReleaseGateStatus;
@@ -685,7 +691,7 @@ export async function getReleaseGate(
   } else if (!currentDefaultSha) {
     status = "blocked";
     blockedReason = `Could not resolve head for default branch ${defaultBranch}: head unknown.`;
-  } else if (latestRun?.status === "running") {
+  } else if (latestRun?.status === "running" || visual.latestRun?.status === "running") {
     status = "running";
   } else if (
     !latestRun ||
@@ -715,6 +721,7 @@ export async function getReleaseGate(
     const anyOpenBlocking = openFindings.some((f) => f.blocking);
     const anyUnticked = checklist.some((item) => !item.ticked);
     const uatPass = uat.gateLine.status === "pass";
+    const visualPass = visual.gateLine.status === "pass";
 
     if (anyCheckError || anyUndecidedBlocking) {
       status = "blocked";
@@ -722,8 +729,11 @@ export async function getReleaseGate(
       status = "needs-decision";
     } else if (anyOpenBlocking) {
       status = "blocked";
-    } else if (!uatPass) {
+    } else if (!uatPass || !visualPass) {
       status = "blocked";
+      if (!visualPass && uatPass && visual.gateLine.detail) {
+        blockedReason = visual.gateLine.detail;
+      }
     } else if (anyUnticked) {
       status = "checklist";
     } else {
@@ -732,7 +742,7 @@ export async function getReleaseGate(
   }
 
   const combinedChecks: GateRunChecks | null = latestRun?.checks
-    ? { ...(latestRun.checks as GateRunChecks), uat: uat.gateLine }
+    ? { ...(latestRun.checks as GateRunChecks), uat: uat.gateLine, visual: visual.gateLine }
     : null;
 
   return {
@@ -749,6 +759,7 @@ export async function getReleaseGate(
     checklist,
     milestoneTasksSummary,
     uat,
+    visual,
   };
 }
 

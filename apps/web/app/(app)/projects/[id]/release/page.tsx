@@ -65,6 +65,26 @@ export default function ReleaseGatePage() {
     busy: boolean;
   } | null>(null);
 
+  // Visual diff state (T6.6)
+  const [visualBusy, setVisualBusy] = useState(false);
+  const [confirmMockName, setConfirmMockName] = useState("");
+  const [confirmMockBusy, setConfirmMockBusy] = useState(false);
+  const [screenListRows, setScreenListRows] = useState<
+    Array<{ name: string; appPath: string; mockAnchor: string }>
+  >([]);
+  const [screenListDirty, setScreenListDirty] = useState(false);
+  const [savingScreenList, setSavingScreenList] = useState(false);
+  const [visualDialog, setVisualDialog] = useState<{
+    resultId: number;
+    runId: number;
+    currentSha256: string;
+    screenName: string;
+    type: "accept" | "reject";
+    note: string;
+    checkCommand: string;
+    busy: boolean;
+  } | null>(null);
+
   const pollTimerRef = useRef<NodeJS.Timeout | null>(null);
 
   const loadGate = useCallback(
@@ -100,7 +120,8 @@ export default function ReleaseGatePage() {
       runningChecks ||
       gate?.uat?.session?.status === "starting" ||
       Boolean(gate?.uat?.recording?.active) ||
-      gate?.uat?.replay?.status === "running";
+      gate?.uat?.replay?.status === "running" ||
+      gate?.visual?.latestRun?.status === "running";
     if (isRunning) {
       pollTimerRef.current = setTimeout(() => {
         loadGate(false);
@@ -122,9 +143,22 @@ export default function ReleaseGatePage() {
     gate?.uat?.session?.status,
     gate?.uat?.recording?.active,
     gate?.uat?.replay?.status,
+    gate?.visual?.latestRun?.status,
     runningChecks,
     loadGate,
   ]);
+
+  useEffect(() => {
+    if (gate?.visual?.screenList && !screenListDirty) {
+      setScreenListRows(
+        gate.visual.screenList.map((s) => ({
+          name: s.name,
+          appPath: s.appPath,
+          mockAnchor: s.mockAnchor ?? "",
+        })),
+      );
+    }
+  }, [gate?.visual?.screenList, screenListDirty]);
 
   useEffect(() => {
     if (gate?.uat?.config) {
@@ -479,6 +513,137 @@ export default function ReleaseGatePage() {
     }
   };
 
+  // Visual diff handlers (T6.6)
+  const handleRunVisualDiff = async () => {
+    if (!id || visualBusy || gate?.visual?.latestRun?.status === "running") return;
+    try {
+      setVisualBusy(true);
+      setActionError(null);
+      setActionSuccess(null);
+      const res = await postJson(`/api/projects/${id}/release/visual/run`, {});
+      const body = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+      if (!res.ok) {
+        setActionError(body.error || "Failed to start visual diff.");
+      } else {
+        setActionSuccess("Visual diff started.");
+        await loadGate(false);
+      }
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Failed to start visual diff.");
+    } finally {
+      setVisualBusy(false);
+    }
+  };
+
+  const handleConfirmApprovedMock = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (!id || confirmMockBusy || !gate?.visual?.pendingMockConfirmation) return;
+    if (!confirmMockName.trim()) {
+      setActionError("Please enter your name to confirm the approved mock.");
+      return;
+    }
+    try {
+      setConfirmMockBusy(true);
+      setActionError(null);
+      setActionSuccess(null);
+      const res = await postJson(`/api/projects/${id}/release/visual/confirm-mock`, {
+        confirmedBy: confirmMockName.trim(),
+        sha256: gate.visual.pendingMockConfirmation.sha256,
+      });
+      const body = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+      if (!res.ok) {
+        setActionError(body.error || "Failed to confirm approved mock.");
+      } else {
+        setConfirmMockName("");
+        setActionSuccess("Approved mock confirmed and frozen.");
+        await loadGate(false);
+      }
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Failed to confirm approved mock.");
+    } finally {
+      setConfirmMockBusy(false);
+    }
+  };
+
+  const handleSaveScreenList = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (!id || savingScreenList) return;
+    try {
+      setSavingScreenList(true);
+      setActionError(null);
+      setActionSuccess(null);
+      const res = await postJson(`/api/projects/${id}/release/visual/screens`, {
+        screens: screenListRows.map((row) => ({
+          name: row.name.trim(),
+          appPath: row.appPath.trim(),
+          mockAnchor: row.mockAnchor.trim() || null,
+        })),
+      });
+      const body = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+      if (!res.ok) {
+        setActionError(body.error || "Failed to save visual screen list.");
+      } else {
+        setScreenListDirty(false);
+        setActionSuccess("Fallback screen list saved.");
+        await loadGate(false);
+      }
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Failed to save screen list.");
+    } finally {
+      setSavingScreenList(false);
+    }
+  };
+
+  const handleVisualDialogSubmit = async () => {
+    if (!id || !visualDialog || visualDialog.busy) return;
+    const { resultId, runId, currentSha256, type, note, checkCommand } = visualDialog;
+    try {
+      setVisualDialog((prev) => (prev ? { ...prev, busy: true } : null));
+      setActionError(null);
+      setActionSuccess(null);
+
+      const endpoint =
+        type === "accept"
+          ? `/api/projects/${id}/release/visual/results/${resultId}/accept`
+          : `/api/projects/${id}/release/visual/results/${resultId}/reject`;
+      const payload =
+        type === "accept"
+          ? { runId, currentSha256, note: note.trim() || undefined }
+          : {
+              runId,
+              currentSha256,
+              note: note.trim() || undefined,
+              checkCommand: checkCommand.trim() || undefined,
+            };
+
+      const res = await postJson(endpoint, payload);
+      const body = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        task?: { code: string };
+      };
+      if (!res.ok) {
+        setActionError(body.error || `Failed to ${type} visual difference.`);
+      } else {
+        setVisualDialog(null);
+        setActionSuccess(
+          type === "accept"
+            ? "Visual difference accepted and reference updated."
+            : body.task
+              ? `Visual difference rejected and fix task ${body.task.code} created.`
+              : "Visual difference rejected; blocking gate finding logged.",
+        );
+        await loadGate(false);
+      }
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : `Failed to ${type} visual difference.`,
+      );
+    } finally {
+      setVisualDialog((prev) => (prev ? { ...prev, busy: false } : null));
+    }
+  };
+
   const isVerifyStage = gate?.stage === "verify";
 
   return (
@@ -596,6 +761,11 @@ export default function ReleaseGatePage() {
                 name="UAT"
                 status={gate.checks?.uat?.status ?? gate.uat?.gateLine?.status}
                 detail={gate.checks?.uat?.detail ?? gate.uat?.gateLine?.detail}
+              />
+              <CheckRow
+                name="Visual diff"
+                status={gate.checks?.visual?.status ?? gate.visual?.gateLine?.status}
+                detail={gate.checks?.visual?.detail ?? gate.visual?.gateLine?.detail}
               />
             </div>
           </section>
@@ -1331,6 +1501,444 @@ export default function ReleaseGatePage() {
                 </div>
               )}
             </div>
+          </section>
+
+          {/* 5b. Visual Diff Against Approved Mock (T6.6, ADR 0025) */}
+          <section className="release-section" aria-label="Visual diff">
+            <div className="release-section-header">
+              <h2>Visual diff</h2>
+              <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
+                {gate.visual?.latestRun && (
+                  <span className="uat-recording-meta">
+                    Status: <strong>{gate.visual.latestRun.status}</strong> · Source:{" "}
+                    <code>{gate.visual.screenSource}</code> · Head{" "}
+                    <code>{gate.visual.latestRun.headSha.slice(0, 8)}</code>
+                  </span>
+                )}
+                <button
+                  type="button"
+                  className="btn-secondary-sm"
+                  disabled={
+                    visualBusy ||
+                    gate.uat?.session?.status !== "running" ||
+                    !gate.visual?.approvedMock ||
+                    gate.visual?.latestRun?.status === "running"
+                  }
+                  title={
+                    gate.uat?.session?.status !== "running"
+                      ? "Start a UAT session to run visual diff"
+                      : !gate.visual?.approvedMock
+                        ? "Confirm the approved mock first"
+                        : undefined
+                  }
+                  onClick={handleRunVisualDiff}
+                >
+                  {gate.visual?.latestRun?.status === "running" || visualBusy
+                    ? "Running visual diff…"
+                    : "Run again"}
+                </button>
+              </div>
+            </div>
+
+            {/* Pre-T6.6 Milestone Mock Confirmation Prompt (never renders HTML) */}
+            {!gate.visual?.approvedMock && gate.visual?.pendingMockConfirmation ? (
+              <div className="uat-config-card">
+                <div className="uat-config-label">Confirm approved mock (release head)</div>
+                <p className="review-muted-text">
+                  This milestone was started before mock freezing. Review the release head{" "}
+                  <code>docs/mock.html</code> source below (shown as plain text) and confirm it as the
+                  approved mock before the first visual diff run.
+                </p>
+                <div className="uat-config-row">
+                  <span className="uat-config-label">SHA-256:</span>
+                  <code className="uat-config-val">{gate.visual.pendingMockConfirmation.sha256}</code>
+                </div>
+                <pre className="uat-script-pre">
+                  <code>{gate.visual.pendingMockConfirmation.htmlPreview}</code>
+                </pre>
+                <form
+                  onSubmit={handleConfirmApprovedMock}
+                  style={{ display: "flex", gap: "8px", alignItems: "center" }}
+                >
+                  <input
+                    type="text"
+                    className="release-dialog-input"
+                    style={{ flex: 1 }}
+                    placeholder="Confirmed by (your name)"
+                    value={confirmMockName}
+                    disabled={confirmMockBusy}
+                    onChange={(e) => setConfirmMockName(e.target.value)}
+                    required
+                  />
+                  <button
+                    type="submit"
+                    className="btn-primary-sm"
+                    disabled={confirmMockBusy || !confirmMockName.trim()}
+                  >
+                    {confirmMockBusy ? "Confirming…" : "Confirm approved mock"}
+                  </button>
+                </form>
+              </div>
+            ) : !gate.visual?.approvedMock ? (
+              <p className="review-muted-text">
+                No frozen approved mock found for this release and no <code>docs/mock.html</code> on
+                the release head.
+              </p>
+            ) : (
+              <div className="uat-config-card">
+                <div className="uat-item-header">
+                  <div className="uat-item-badges">
+                    <span className="uat-config-label">Frozen Approved Mock</span>
+                    <span className="finding-badge finding-check-badge">
+                      {gate.visual.approvedMock.source}
+                    </span>
+                    <span className="uat-recording-meta">
+                      sha256: <code>{gate.visual.approvedMock.sha256.slice(0, 12)}</code>
+                      {gate.visual.approvedMock.confirmedBy
+                        ? ` · ${gate.visual.approvedMock.confirmedBy}`
+                        : ""}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Fallback Screen List Editor */}
+            <div className="uat-config-card">
+              <div className="uat-item-header">
+                <span className="uat-config-label">
+                  Fallback Screen List {gate.visual?.markersLocked ? "(read-only — mock markers active)" : ""}
+                </span>
+                {!gate.visual?.markersLocked && (
+                  <button
+                    type="button"
+                    className="btn-secondary-sm"
+                    disabled={savingScreenList || screenListRows.length >= 50}
+                    onClick={() => {
+                      setScreenListDirty(true);
+                      setScreenListRows((prev) => [...prev, { name: "", appPath: "/", mockAnchor: "" }]);
+                    }}
+                  >
+                    + Add screen
+                  </button>
+                )}
+              </div>
+
+              {gate.visual?.markersLocked ? (
+                <p className="review-muted-text">
+                  The frozen mock defines <code>data-screen</code> markers, which take precedence over the
+                  fallback list.
+                </p>
+              ) : null}
+
+              {screenListRows.length === 0 ? (
+                <p className="review-muted-text">
+                  {gate.visual?.markersLocked
+                    ? "No fallback screens stored."
+                    : "No fallback screens configured. Used only when the frozen mock has no data-screen markers."}
+                </p>
+              ) : (
+                <div className="visual-screens-grid">
+                  {screenListRows.map((row, idx) => (
+                    <div key={idx} className="visual-screen-row">
+                      <input
+                        type="text"
+                        className="release-dialog-input"
+                        placeholder="screen-name"
+                        value={row.name}
+                        disabled={gate.visual?.markersLocked || savingScreenList}
+                        onChange={(e) => {
+                          setScreenListDirty(true);
+                          const val = e.target.value;
+                          setScreenListRows((prev) =>
+                            prev.map((r, i) => (i === idx ? { ...r, name: val } : r)),
+                          );
+                        }}
+                      />
+                      <input
+                        type="text"
+                        className="release-dialog-input"
+                        placeholder="/app/path"
+                        value={row.appPath}
+                        disabled={gate.visual?.markersLocked || savingScreenList}
+                        onChange={(e) => {
+                          setScreenListDirty(true);
+                          const val = e.target.value;
+                          setScreenListRows((prev) =>
+                            prev.map((r, i) => (i === idx ? { ...r, appPath: val } : r)),
+                          );
+                        }}
+                      />
+                      <input
+                        type="text"
+                        className="release-dialog-input"
+                        placeholder="#anchor (optional)"
+                        value={row.mockAnchor}
+                        disabled={gate.visual?.markersLocked || savingScreenList}
+                        onChange={(e) => {
+                          setScreenListDirty(true);
+                          const val = e.target.value;
+                          setScreenListRows((prev) =>
+                            prev.map((r, i) => (i === idx ? { ...r, mockAnchor: val } : r)),
+                          );
+                        }}
+                      />
+                      {!gate.visual?.markersLocked && (
+                        <button
+                          type="button"
+                          className="btn-secondary-sm"
+                          disabled={savingScreenList}
+                          onClick={() => {
+                            setScreenListDirty(true);
+                            setScreenListRows((prev) => prev.filter((_, i) => i !== idx));
+                          }}
+                        >
+                          Remove
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {!gate.visual?.markersLocked && (
+                <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                  <button
+                    type="button"
+                    className="btn-primary-sm"
+                    disabled={savingScreenList}
+                    onClick={handleSaveScreenList}
+                  >
+                    {savingScreenList ? "Saving…" : "Save screen list"}
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {gate.visual?.latestRun?.status === "error" && gate.visual.latestRun.error && (
+              <div className="review-alert review-alert-error" role="alert">
+                Visual diff run error: {gate.visual.latestRun.error}
+              </div>
+            )}
+
+            {/* Screen Comparison Results */}
+            {!gate.visual?.results || gate.visual.results.length === 0 ? (
+              <p className="review-muted-text">
+                {gate.visual?.latestRun?.status === "done"
+                  ? "No screens captured in the latest visual run."
+                  : "Visual diff results will appear here once a UAT session runs visual capture."}
+              </p>
+            ) : (
+              <div className="visual-results-list">
+                {gate.visual.results.map((r) => {
+                  const isDialogOpen = visualDialog?.resultId === r.id;
+                  const statusBadgeClass =
+                    r.status === "same"
+                      ? "uat-mark-badge-pass"
+                      : r.status === "different"
+                        ? "uat-mark-badge-retest"
+                        : "uat-mark-badge-fail";
+                  return (
+                    <div key={r.id} className="visual-result-card">
+                      <div className="uat-item-header">
+                        <div className="uat-item-badges">
+                          <span className="uat-recording-name">{r.screenName}</span>
+                          <span className="finding-badge finding-check-badge">{r.appPath}</span>
+                          <span className={`finding-badge ${statusBadgeClass}`}>{r.status}</span>
+                          {typeof r.diffRatio === "number" && (
+                            <span className="uat-recording-meta">
+                              {(r.diffRatio * 100).toFixed(2)}% diff
+                            </span>
+                          )}
+                          {r.decision && (
+                            <span className="finding-badge finding-outcome-badge">
+                              {r.decision}
+                            </span>
+                          )}
+                        </div>
+
+                        {r.status === "different" && !r.decision && (
+                          <div className="uat-item-actions">
+                            <button
+                              type="button"
+                              className="btn-primary-sm"
+                              onClick={() =>
+                                setVisualDialog({
+                                  resultId: r.id,
+                                  runId: r.runId,
+                                  currentSha256: r.currentSha256 ?? "",
+                                  screenName: r.screenName,
+                                  type: "accept",
+                                  note: "",
+                                  checkCommand: "",
+                                  busy: false,
+                                })
+                              }
+                            >
+                              Accept
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-secondary-sm"
+                              onClick={() =>
+                                setVisualDialog({
+                                  resultId: r.id,
+                                  runId: r.runId,
+                                  currentSha256: r.currentSha256 ?? "",
+                                  screenName: r.screenName,
+                                  type: "reject",
+                                  note: "",
+                                  checkCommand: "",
+                                  busy: false,
+                                })
+                              }
+                            >
+                              Reject
+                            </button>
+                          </div>
+                        )}
+                      </div>
+
+                      {r.error && <div className="release-finding-detail">{r.error}</div>}
+
+                      {(r.referenceUrl || r.currentUrl || r.diffUrl) && (
+                        <div className="visual-images-grid">
+                          <div className="visual-image-pane">
+                            <span className="uat-config-label">
+                              Reference ({r.referenceSource ?? "mock"})
+                            </span>
+                            {r.referenceUrl ? (
+                              <img
+                                className="visual-image-frame"
+                                src={r.referenceUrl}
+                                alt={`${r.screenName} reference`}
+                              />
+                            ) : (
+                              <span className="review-muted-text">None</span>
+                            )}
+                          </div>
+                          <div className="visual-image-pane">
+                            <span className="uat-config-label">Current app</span>
+                            {r.currentUrl ? (
+                              <img
+                                className="visual-image-frame"
+                                src={r.currentUrl}
+                                alt={`${r.screenName} current`}
+                              />
+                            ) : (
+                              <span className="review-muted-text">None</span>
+                            )}
+                          </div>
+                          <div className="visual-image-pane">
+                            <span className="uat-config-label">Diff</span>
+                            {r.diffUrl ? (
+                              <img
+                                className="visual-image-frame"
+                                src={r.diffUrl}
+                                alt={`${r.screenName} diff`}
+                              />
+                            ) : (
+                              <span className="review-muted-text">None</span>
+                            )}
+                          </div>
+                        </div>
+                      )}
+
+                      {r.decision && (
+                        <div className="release-finding-outcome-details">
+                          <span>
+                            <strong>Decision:</strong> {r.decision}
+                            {r.decidedAt ? ` (${new Date(r.decidedAt).toLocaleTimeString()})` : ""}
+                          </span>
+                          {r.decisionNote && <span>Note: {r.decisionNote}</span>}
+                          {r.fixTaskId && <span>Fix task ID: {r.fixTaskId}</span>}
+                        </div>
+                      )}
+
+                      {isDialogOpen && visualDialog && (
+                        <div className="release-dialog-panel">
+                          <div className="release-dialog-title">
+                            {visualDialog.type === "accept"
+                              ? `Accept difference on "${r.screenName}"`
+                              : `Reject difference on "${r.screenName}"`}
+                          </div>
+                          <label
+                            className="release-dialog-label"
+                            htmlFor={`visual-note-${r.id}`}
+                          >
+                            Note (optional, max 2000 chars):
+                          </label>
+                          <textarea
+                            id={`visual-note-${r.id}`}
+                            rows={2}
+                            className="release-dialog-textarea"
+                            placeholder={
+                              visualDialog.type === "accept"
+                                ? "Explain why the new visual state is intended..."
+                                : "Describe what looks wrong compared to the mock..."
+                            }
+                            value={visualDialog.note}
+                            disabled={visualDialog.busy}
+                            onChange={(e) =>
+                              setVisualDialog((prev) =>
+                                prev ? { ...prev, note: e.target.value } : null,
+                              )
+                            }
+                          />
+
+                          {visualDialog.type === "reject" && (
+                            <>
+                              <label
+                                className="release-dialog-label"
+                                htmlFor={`visual-cmd-${r.id}`}
+                              >
+                                Fix task check command (optional — enter to create fix task now, or leave blank to log blocking finding):
+                              </label>
+                              <input
+                                id={`visual-cmd-${r.id}`}
+                                type="text"
+                                className="release-dialog-input"
+                                placeholder="e.g. pnpm test:e2e"
+                                value={visualDialog.checkCommand}
+                                disabled={visualDialog.busy}
+                                onChange={(e) =>
+                                  setVisualDialog((prev) =>
+                                    prev ? { ...prev, checkCommand: e.target.value } : null,
+                                  )
+                                }
+                              />
+                            </>
+                          )}
+
+                          <div className="release-dialog-actions">
+                            <button
+                              type="button"
+                              className="btn-secondary-sm"
+                              disabled={visualDialog.busy}
+                              onClick={() => setVisualDialog(null)}
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-primary-sm"
+                              disabled={visualDialog.busy}
+                              onClick={handleVisualDialogSubmit}
+                            >
+                              {visualDialog.busy
+                                ? "Saving…"
+                                : visualDialog.type === "accept"
+                                  ? "Confirm accept"
+                                  : "Confirm reject"}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </section>
 
           {/* 5. Gate Findings */}
