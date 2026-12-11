@@ -29,7 +29,7 @@ import { isAbsolute, join, relative } from "node:path";
 import { and, desc, eq, isNull } from "drizzle-orm";
 import pixelmatch from "pixelmatch";
 import { PNG } from "pngjs";
-import type { Browser, Request } from "playwright";
+import type { Browser, Page, Request } from "playwright";
 import type { DaedalusDb } from "@daedalus/db";
 import {
   approvedMocks,
@@ -58,6 +58,7 @@ export const MAX_SCREEN_NAME_LENGTH = 60;
 export const MAX_APP_PATH_LENGTH = 300;
 export const MAX_ANCHOR_LENGTH = 100;
 export const MAX_VISUAL_PNG_BYTES = 20 * 1024 * 1024;
+export const MAX_VISUAL_PNG_DIMENSION = 16_384;
 export const MAX_VISUAL_IMAGE_PIXELS = 32_000_000;
 export const VISUAL_VIEWPORT = { width: 1280, height: 800 } as const;
 export const VISUAL_MAX_HEIGHT = 8000;
@@ -68,6 +69,7 @@ export const MAX_VISUAL_ERROR_CHARS = 2000;
 export const MAX_VISUAL_NOTE_CHARS = 2000;
 
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const PNG_IHDR_TYPE = Buffer.from("IHDR", "ascii");
 const SCREEN_NAME_RE = /^[a-z0-9-]{1,60}$/;
 const MOCK_ANCHOR_RE = /^#[A-Za-z0-9_-]{1,100}$/;
 const SCHEME_PREFIX_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
@@ -414,6 +416,27 @@ export function parsePngBuffer(buf: Buffer, label = "PNG"): PNG {
   if (buf.length < PNG_MAGIC.length || !buf.subarray(0, PNG_MAGIC.length).equals(PNG_MAGIC)) {
     throw new VisualError(`${label} is not a valid PNG image.`, 400);
   }
+  if (
+    buf.length < 24 ||
+    buf.readUInt32BE(8) !== 13 ||
+    !buf.subarray(12, 16).equals(PNG_IHDR_TYPE)
+  ) {
+    throw new VisualError(`${label} is not a valid PNG image.`, 400);
+  }
+
+  const ihdrWidth = buf.readUInt32BE(16);
+  const ihdrHeight = buf.readUInt32BE(20);
+  if (
+    ihdrWidth === 0 ||
+    ihdrHeight === 0 ||
+    ihdrWidth > MAX_VISUAL_PNG_DIMENSION ||
+    ihdrHeight > MAX_VISUAL_PNG_DIMENSION
+  ) {
+    throw new VisualError(`${label} has invalid dimensions.`, 400);
+  }
+  if (ihdrWidth * ihdrHeight > MAX_VISUAL_IMAGE_PIXELS) {
+    throw new VisualError(`${label} exceeds maximum pixel limit.`, 400);
+  }
 
   let decoded: PNG;
   try {
@@ -443,13 +466,15 @@ export function parsePngBuffer(buf: Buffer, label = "PNG"): PNG {
   return decoded;
 }
 
-function clipPngHeight(buf: Buffer, maxHeight: number): Buffer {
+function clipPngDimensions(buf: Buffer, maxWidth: number, maxHeight: number): Buffer {
   const png = parsePngBuffer(buf, "Captured PNG");
-  if (png.height <= maxHeight) {
+  if (png.width <= maxWidth && png.height <= maxHeight) {
     return buf;
   }
-  const out = new PNG({ width: png.width, height: maxHeight });
-  PNG.bitblt(png, out, 0, 0, png.width, maxHeight, 0, 0);
+  const width = Math.min(png.width, maxWidth);
+  const height = Math.min(png.height, maxHeight);
+  const out = new PNG({ width, height });
+  PNG.bitblt(png, out, 0, 0, width, height, 0, 0);
   const clipped = PNG.sync.write(out);
   if (clipped.length > MAX_VISUAL_PNG_BYTES) {
     throw new VisualError("Clipped PNG exceeds 20 MiB limit.", 400);
@@ -553,7 +578,7 @@ function buildScrubbedLaunchEnv(): Record<string, string> {
   return out;
 }
 
-async function readMarkersInPage(page: import("playwright").Page): Promise<RawMockMarker[]> {
+async function readMarkersInPage(page: Page): Promise<RawMockMarker[]> {
   return page.evaluate(() => {
     const byEl = new Map<Element, { name: string | null; appPath: string | null }>();
     for (const el of Array.from(document.querySelectorAll("[data-screen]"))) {
@@ -572,6 +597,93 @@ async function readMarkersInPage(page: import("playwright").Page): Promise<RawMo
     }
     return Array.from(byEl.values());
   });
+}
+
+export type ElementClipRect = {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+};
+
+/**
+ * Compute a safe Playwright screenshot clip rectangle in document coordinates,
+ * shrinking width/height when the origin is negative and capping to
+ * `VISUAL_VIEWPORT.width` and `VISUAL_MAX_HEIGHT`. Returns null if the resulting
+ * clip has width or height below 1 (or non-finite coordinates).
+ */
+export function computeElementClipRect(
+  box: { x: number; y: number; width: number; height: number },
+  scroll: { x: number; y: number },
+): ElementClipRect | null {
+  if (
+    !Number.isFinite(box.x) ||
+    !Number.isFinite(box.y) ||
+    !Number.isFinite(box.width) ||
+    !Number.isFinite(box.height) ||
+    !Number.isFinite(scroll.x) ||
+    !Number.isFinite(scroll.y)
+  ) {
+    return null;
+  }
+
+  const rawX = box.x + scroll.x;
+  const rawY = box.y + scroll.y;
+  const x = Math.max(0, rawX);
+  const y = Math.max(0, rawY);
+  const adjustedWidth = rawX < 0 ? box.width + rawX : box.width;
+  const adjustedHeight = rawY < 0 ? box.height + rawY : box.height;
+  const width = Math.min(adjustedWidth, VISUAL_VIEWPORT.width);
+  const height = Math.min(adjustedHeight, VISUAL_MAX_HEIGHT);
+
+  if (width < 1 || height < 1) {
+    return null;
+  }
+
+  return { x, y, width, height };
+}
+
+async function captureClippedPageScreenshot(page: Page): Promise<Buffer> {
+  const scrollHeight = await page.evaluate(() =>
+    Math.max(
+      document.documentElement?.scrollHeight ?? 0,
+      document.body?.scrollHeight ?? 0,
+      window.innerHeight,
+    ),
+  );
+  const clipHeight = Math.max(1, Math.min(scrollHeight, VISUAL_MAX_HEIGHT));
+  const rawPng = await page.screenshot({
+    fullPage: true,
+    clip: {
+      x: 0,
+      y: 0,
+      width: VISUAL_VIEWPORT.width,
+      height: clipHeight,
+    },
+    animations: "disabled",
+    caret: "hide",
+    timeout: VISUAL_CAPTURE_TIMEOUT_MS,
+  });
+  return clipPngDimensions(rawPng, VISUAL_VIEWPORT.width, VISUAL_MAX_HEIGHT);
+}
+
+async function captureClippedElementScreenshot(
+  page: Page,
+  box: { x: number; y: number; width: number; height: number },
+): Promise<Buffer | null> {
+  const scroll = await page.evaluate(() => ({ x: window.scrollX, y: window.scrollY }));
+  const clip = computeElementClipRect(box, scroll);
+  if (!clip) {
+    return null;
+  }
+  const rawPng = await page.screenshot({
+    fullPage: true,
+    clip,
+    animations: "disabled",
+    caret: "hide",
+    timeout: VISUAL_CAPTURE_TIMEOUT_MS,
+  });
+  return clipPngDimensions(rawPng, VISUAL_VIEWPORT.width, VISUAL_MAX_HEIGHT);
 }
 
 export const defaultVisualCapturer: VisualCapturer = {
@@ -702,7 +814,7 @@ export const defaultVisualCapturer: VisualCapturer = {
               .scrollIntoViewIfNeeded({ timeout: VISUAL_CAPTURE_TIMEOUT_MS })
               .catch(() => undefined);
             const box = await locator.boundingBox();
-            if (!box || box.width <= 0 || box.height <= 0) {
+            if (!box || box.width < 1 || box.height < 1) {
               captures.set(s.name, {
                 screenName: s.name,
                 png: null,
@@ -710,12 +822,15 @@ export const defaultVisualCapturer: VisualCapturer = {
               });
               continue;
             }
-            const rawPng = await locator.screenshot({
-              animations: "disabled",
-              caret: "hide",
-              timeout: VISUAL_CAPTURE_TIMEOUT_MS,
-            });
-            const clipped = clipPngHeight(rawPng, VISUAL_MAX_HEIGHT);
+            const clipped = await captureClippedElementScreenshot(page, box);
+            if (!clipped) {
+              captures.set(s.name, {
+                screenName: s.name,
+                png: null,
+                error: `Marked mock screen "${s.name}" is not visible or has zero size.`,
+              });
+              continue;
+            }
             captures.set(s.name, { screenName: s.name, png: clipped });
           } catch (err) {
             captures.set(s.name, {
@@ -757,13 +872,7 @@ export const defaultVisualCapturer: VisualCapturer = {
           } else {
             await page.evaluate(() => window.scrollTo(0, 0));
           }
-          const rawPng = await page.screenshot({
-            fullPage: true,
-            animations: "disabled",
-            caret: "hide",
-            timeout: VISUAL_CAPTURE_TIMEOUT_MS,
-          });
-          const clipped = clipPngHeight(rawPng, VISUAL_MAX_HEIGHT);
+          const clipped = await captureClippedPageScreenshot(page);
           captures.set(s.name, { screenName: s.name, png: clipped });
         } catch (err) {
           captures.set(s.name, {
@@ -909,13 +1018,7 @@ export const defaultVisualCapturer: VisualCapturer = {
           const finalUrl = page.url();
           checkAppNavigationOrigin(expectedOrigin, [finalUrl]);
 
-          const rawPng = await page.screenshot({
-            fullPage: true,
-            animations: "disabled",
-            caret: "hide",
-            timeout: VISUAL_CAPTURE_TIMEOUT_MS,
-          });
-          const clipped = clipPngHeight(rawPng, VISUAL_MAX_HEIGHT);
+          const clipped = await captureClippedPageScreenshot(page);
           captures.set(s.name, {
             screenName: s.name,
             png: clipped,

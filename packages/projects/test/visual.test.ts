@@ -12,7 +12,7 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { chromium, type Page } from "playwright";
 import { PNG } from "pngjs";
@@ -40,6 +40,7 @@ import {
   buildMockPrompt,
   checkAppNavigationOrigin,
   comparePngBuffers,
+  computeElementClipRect,
   confirmApprovedMock,
   createSolidPng,
   decideFinding,
@@ -48,6 +49,7 @@ import {
   getUatState,
   getVisualState,
   markUatItem,
+  parsePngBuffer,
   recoverUatSessionsOnStartup,
   rejectVisualResult,
   resolveVisualFilePath,
@@ -65,6 +67,8 @@ import {
   validateMockMarkers,
   validateScreenList,
   validateScreenName,
+  VISUAL_MAX_HEIGHT,
+  VISUAL_VIEWPORT,
   VisualError,
   type UatBrowserLauncher,
   type UatDeps,
@@ -1460,5 +1464,204 @@ describe("Visual diff against approved mock (T6.6, ADR 0025)", () => {
 
     const gate = await getReleaseGate(db, projectRow, { dataDir });
     expect(gate.status).toBe("blocked");
+  });
+
+  it("parsePngBuffer refuses a small hand-built PNG whose IHDR declares 100000 x 100000 without decoding it", () => {
+    const validSmall = createSolidPng(1, 1, [0, 0, 0, 255]);
+    const bomb = Buffer.from(validSmall);
+    bomb.writeUInt32BE(100_000, 16);
+    bomb.writeUInt32BE(100_000, 20);
+
+    const readSpy = vi.spyOn(PNG.sync, "read");
+    try {
+      const started = Date.now();
+      expect(() => parsePngBuffer(bomb, "Bomb PNG")).toThrowError(VisualError);
+      try {
+        parsePngBuffer(bomb, "Bomb PNG");
+      } catch (err) {
+        expect(err).toBeInstanceOf(VisualError);
+        expect((err as VisualError).status).toBe(400);
+        expect((err as VisualError).message).toBe("Bomb PNG has invalid dimensions.");
+      }
+      expect(Date.now() - started).toBeLessThan(1000);
+      expect(readSpy).not.toHaveBeenCalled();
+    } finally {
+      readSpy.mockRestore();
+    }
+  });
+
+  it("parsePngBuffer refuses an IHDR with width 0 and a buffer whose first chunk is not IHDR", () => {
+    const validSmall = createSolidPng(1, 1, [0, 0, 0, 255]);
+
+    const zeroWidth = Buffer.from(validSmall);
+    zeroWidth.writeUInt32BE(0, 16);
+    expect(() => parsePngBuffer(zeroWidth, "Zero PNG")).toThrowError(
+      new VisualError("Zero PNG has invalid dimensions.", 400),
+    );
+
+    const wrongChunk = Buffer.from(validSmall);
+    wrongChunk.write("tEXt", 12, "ascii");
+    expect(() => parsePngBuffer(wrongChunk, "Non-IHDR PNG")).toThrowError(
+      new VisualError("Non-IHDR PNG is not a valid PNG image.", 400),
+    );
+  });
+
+  it("real Playwright capture: a 50000px tall marked mock screen is clipped to VISUAL_MAX_HEIGHT without timing out", async (ctx) => {
+    let exe = "";
+    try {
+      exe = chromium.executablePath();
+    } catch {
+      // Chromium binary not installed
+    }
+    if (!exe || !existsSync(exe)) {
+      console.warn(
+        "Skipping real Chromium tall-screen visual capture test: Playwright Chromium binary is not installed.",
+      );
+      ctx.skip();
+      return;
+    }
+
+    const tallHtml = [
+      "<!DOCTYPE html><html><body style='margin:0'>",
+      '<div data-screen="tall" data-app-path="/" style="width:1280px;height:50000px;background:linear-gradient(#112233,#445566)">Tall</div>',
+      "</body></html>",
+    ].join("");
+
+    const res = await defaultVisualCapturer.captureMock(tallHtml, []);
+    const cap = res.captures.get("tall");
+    expect(cap).toBeDefined();
+    expect(cap?.error).toBeUndefined();
+    expect(cap?.png).toBeInstanceOf(Buffer);
+    const decoded = parsePngBuffer(cap!.png!, "Tall capture");
+    expect(decoded.height).toBe(VISUAL_MAX_HEIGHT);
+  });
+
+  it("computeElementClipRect caps width to VISUAL_VIEWPORT.width, shrinks width/height on negative origin, and returns null below 1px", () => {
+    expect(
+      computeElementClipRect({ x: 0, y: 0, width: 100_000, height: 50_000 }, { x: 0, y: 0 }),
+    ).toEqual({
+      x: 0,
+      y: 0,
+      width: VISUAL_VIEWPORT.width,
+      height: VISUAL_MAX_HEIGHT,
+    });
+
+    // Negative box.x + scroll.x shrinks width by the negative offset before capping
+    expect(
+      computeElementClipRect({ x: -100, y: 20, width: 500, height: 100 }, { x: 0, y: 0 }),
+    ).toEqual({
+      x: 0,
+      y: 20,
+      width: 400,
+      height: 100,
+    });
+    expect(
+      computeElementClipRect({ x: -100, y: 20, width: 2000, height: 100 }, { x: 0, y: 0 }),
+    ).toEqual({
+      x: 0,
+      y: 20,
+      width: VISUAL_VIEWPORT.width,
+      height: 100,
+    });
+
+    // Negative box.y + scroll.y shrinks height by the negative offset before capping
+    expect(
+      computeElementClipRect({ x: 10, y: -40, width: 300, height: 100 }, { x: 0, y: 0 }),
+    ).toEqual({
+      x: 10,
+      y: 0,
+      width: 300,
+      height: 60,
+    });
+
+    // Clip width or height below 1 fails closed (returns null)
+    expect(
+      computeElementClipRect({ x: -200, y: 0, width: 150, height: 100 }, { x: 0, y: 0 }),
+    ).toBeNull();
+    expect(
+      computeElementClipRect({ x: -100, y: 0, width: 100.5, height: 100 }, { x: 0, y: 0 }),
+    ).toBeNull();
+    expect(
+      computeElementClipRect({ x: 0, y: -200, width: 100, height: 150 }, { x: 0, y: 0 }),
+    ).toBeNull();
+    expect(
+      computeElementClipRect({ x: 0, y: 0, width: 0.5, height: 100 }, { x: 0, y: 0 }),
+    ).toBeNull();
+    expect(
+      computeElementClipRect({ x: 0, y: 0, width: 100, height: 0.5 }, { x: 0, y: 0 }),
+    ).toBeNull();
+    expect(
+      computeElementClipRect({ x: Number.NaN, y: 0, width: 100, height: 100 }, { x: 0, y: 0 }),
+    ).toBeNull();
+  });
+
+  it("real Playwright capture: a 50000px wide marked mock screen is clipped to VISUAL_VIEWPORT.width without timing out", async (ctx) => {
+    let exe = "";
+    try {
+      exe = chromium.executablePath();
+    } catch {
+      // Chromium binary not installed
+    }
+    if (!exe || !existsSync(exe)) {
+      console.warn(
+        "Skipping real Chromium wide-screen visual capture test: Playwright Chromium binary is not installed.",
+      );
+      ctx.skip();
+      return;
+    }
+
+    const started = Date.now();
+    const wideHtml = [
+      "<!DOCTYPE html><html><body style='margin:0'>",
+      '<div data-screen="wide" data-app-path="/" style="width:50000px;height:100px;background:linear-gradient(to right,#112233,#445566)">Wide</div>',
+      "</body></html>",
+    ].join("");
+
+    const res = await defaultVisualCapturer.captureMock(wideHtml, []);
+    expect(Date.now() - started).toBeLessThan(10_000);
+    const cap = res.captures.get("wide");
+    expect(cap).toBeDefined();
+    expect(cap?.error).toBeUndefined();
+    expect(cap?.png).toBeInstanceOf(Buffer);
+    const decoded = parsePngBuffer(cap!.png!, "Wide capture");
+    expect(decoded.width).toBeLessThanOrEqual(VISUAL_VIEWPORT.width);
+    expect(decoded.width).toBe(VISUAL_VIEWPORT.width);
+    expect(decoded.height).toBe(100);
+  });
+
+  it("real Playwright capture: negative-x marked mock screen shrinks clip width and completely off-left screen errors", async (ctx) => {
+    let exe = "";
+    try {
+      exe = chromium.executablePath();
+    } catch {
+      // Chromium binary not installed
+    }
+    if (!exe || !existsSync(exe)) {
+      console.warn(
+        "Skipping real Chromium negative-x visual capture test: Playwright Chromium binary is not installed.",
+      );
+      ctx.skip();
+      return;
+    }
+
+    const html = [
+      "<!DOCTYPE html><html><body style='margin:0'>",
+      '<div data-screen="partial" data-app-path="/" style="margin-left:-100px;width:300px;height:80px;background:#112233">Partial</div>',
+      '<div data-screen="offscreen" data-app-path="/off" style="margin-left:-300px;width:200px;height:80px;background:#445566">Off</div>',
+      "</body></html>",
+    ].join("");
+
+    const res = await defaultVisualCapturer.captureMock(html, []);
+
+    const partial = res.captures.get("partial");
+    expect(partial?.error).toBeUndefined();
+    expect(partial?.png).toBeInstanceOf(Buffer);
+    const decodedPartial = parsePngBuffer(partial!.png!, "Partial capture");
+    expect(decodedPartial.width).toBe(200);
+    expect(decodedPartial.height).toBe(80);
+
+    const offscreen = res.captures.get("offscreen");
+    expect(offscreen?.png).toBeNull();
+    expect(offscreen?.error).toBe('Marked mock screen "offscreen" is not visible or has zero size.');
   });
 });
