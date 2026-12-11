@@ -856,4 +856,182 @@ describe("Accept and Ship (T6.8, ADR 0027)", () => {
     const state1 = await getReleaseState(makeDeps(), p1.id);
     expect(state1.canRetryPush).toBe(true);
   });
+
+  it("retryPush (Personal) refuses (409) when mergeSha is no longer on the local default branch", async () => {
+    const { project, headSha, defaultSha } = seedProjectAndPassingGate({ profile: "personal" });
+    await acceptRelease(makeDeps(), project.id, { headSha });
+
+    const rejectingDeps = makeDeps({
+      gitOps: {
+        pushRefs: async () => {
+          throw new GitError("network failure", { exitCode: 1, stderr: "timeout" });
+        },
+      },
+    });
+    const failed = await shipRelease(rejectingDeps, project.id);
+    expect(failed.status).toBe("push-failed");
+    expect(failed.mergeSha).toMatch(/^[0-9a-f]{40}$/);
+
+    // Reset local main back to defaultSha so mergeSha is no longer on main
+    g(repoDir, "update-ref", "refs/heads/main", defaultSha);
+
+    let pushCalls = 0;
+    const retryDeps = makeDeps({
+      gitOps: {
+        pushRefs: async () => {
+          pushCalls++;
+          return { stdout: "", stderr: "" };
+        },
+      },
+    });
+
+    await expect(retryPush(retryDeps, project.id)).rejects.toMatchObject({
+      name: "ShipError",
+      status: 409,
+    });
+    expect(pushCalls).toBe(0);
+    const after = db.select().from(releases).where(eq(releases.id, failed.id)).get();
+    expect(after?.status).toBe("push-failed");
+  });
+
+  it("retryPush (Personal) refuses (409) when mergeSha does not contain acceptedHeadSha", async () => {
+    const { project, headSha } = seedProjectAndPassingGate({ profile: "personal" });
+    await acceptRelease(makeDeps(), project.id, { headSha });
+
+    const rejectingDeps = makeDeps({
+      gitOps: {
+        pushRefs: async () => {
+          throw new GitError("network failure", { exitCode: 1, stderr: "timeout" });
+        },
+      },
+    });
+    const failed = await shipRelease(rejectingDeps, project.id);
+    expect(failed.status).toBe("push-failed");
+
+    // Create an unrelated commit on main that does NOT contain acceptedHeadSha,
+    // point main and the tag to it, and tamper mergeSha in DB to that commit.
+    g(repoDir, "checkout", "main");
+    g(repoDir, "reset", "--hard", "HEAD~1");
+    writeFileSync(join(repoDir, "unrelated.txt"), "unrelated\n");
+    g(repoDir, "add", "unrelated.txt");
+    g(repoDir, "commit", "-m", "unrelated commit on main");
+    const unrelatedSha = g(repoDir, "rev-parse", "HEAD");
+    g(repoDir, "tag", "-f", "-a", "v1.0", "-m", "Release v1.0", unrelatedSha);
+    db.update(releases)
+      .set({ mergeSha: unrelatedSha })
+      .where(eq(releases.id, failed.id))
+      .run();
+
+    let pushCalls = 0;
+    const retryDeps = makeDeps({
+      gitOps: {
+        pushRefs: async () => {
+          pushCalls++;
+          return { stdout: "", stderr: "" };
+        },
+      },
+    });
+
+    await expect(retryPush(retryDeps, project.id)).rejects.toMatchObject({
+      name: "ShipError",
+      status: 409,
+    });
+    expect(pushCalls).toBe(0);
+    const after = db.select().from(releases).where(eq(releases.id, failed.id)).get();
+    expect(after?.status).toBe("push-failed");
+  });
+
+  it("retryPush (Work) refuses (409) when release branch head moved after acceptance", async () => {
+    const { project, headSha } = seedProjectAndPassingGate({
+      profile: "work",
+      gitHost: "gitlab",
+    });
+    await acceptRelease(makeDeps(), project.id, { headSha });
+
+    const rejectingDeps = makeDeps({
+      gitOps: {
+        pushRefs: async () => {
+          throw new GitError("network failure", { exitCode: 1, stderr: "timeout" });
+        },
+      },
+    });
+    const failed = await shipRelease(rejectingDeps, project.id);
+    expect(failed.status).toBe("push-failed");
+
+    // Advance the release branch so its head no longer equals acceptedHeadSha
+    g(repoDir, "checkout", "daedalus/release-v1.0");
+    writeFileSync(join(repoDir, "extra.txt"), "unreviewed\n");
+    g(repoDir, "add", "extra.txt");
+    g(repoDir, "commit", "-m", "unreviewed commit after accept");
+    g(repoDir, "checkout", "main");
+
+    let pushCalls = 0;
+    const retryDeps = makeDeps({
+      gitOps: {
+        pushRefs: async () => {
+          pushCalls++;
+          return { stdout: "", stderr: "" };
+        },
+      },
+    });
+
+    await expect(retryPush(retryDeps, project.id)).rejects.toMatchObject({
+      name: "ShipError",
+      status: 409,
+    });
+    expect(pushCalls).toBe(0);
+    const after = db.select().from(releases).where(eq(releases.id, failed.id)).get();
+    expect(after?.status).toBe("push-failed");
+  });
+
+  it("retryPush (Work) refuses (409) when release gate is no longer pass", async () => {
+    const { project, headSha } = seedProjectAndPassingGate({
+      profile: "work",
+      gitHost: "gitlab",
+    });
+    await acceptRelease(makeDeps(), project.id, { headSha });
+
+    const rejectingDeps = makeDeps({
+      gitOps: {
+        pushRefs: async () => {
+          throw new GitError("network failure", { exitCode: 1, stderr: "timeout" });
+        },
+      },
+    });
+    const failed = await shipRelease(rejectingDeps, project.id);
+    expect(failed.status).toBe("push-failed");
+
+    // Open a blocking finding so getReleaseGate is no longer pass
+    db.insert(gateFindings)
+      .values({
+        projectId: project.id,
+        releaseVersion: "v1.0",
+        check: "secrets",
+        severity: "high",
+        title: "New secret detected before retry",
+        detail: "Leaked token",
+        blocking: true,
+        state: "open",
+        fingerprint: "retry-block-fp-1",
+      })
+      .run();
+
+    let pushCalls = 0;
+    const retryDeps = makeDeps({
+      gitOps: {
+        pushRefs: async () => {
+          pushCalls++;
+          return { stdout: "", stderr: "" };
+        },
+      },
+    });
+
+    await expect(retryPush(retryDeps, project.id)).rejects.toMatchObject({
+      name: "ShipError",
+      status: 409,
+    });
+    expect(pushCalls).toBe(0);
+    const after = db.select().from(releases).where(eq(releases.id, failed.id)).get();
+    expect(after?.status).toBe("push-failed");
+  });
 });

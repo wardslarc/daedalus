@@ -1014,11 +1014,17 @@ export async function retryPush(
     );
   }
 
+  const gitExec = deps.gitOps?.execGit ?? deps.execGit ?? execGit;
+  const gitIsAncestor = deps.gitOps?.isAncestor ?? isAncestor;
   const gitRemoteUrls = deps.gitOps?.remoteUrls ?? remoteUrls;
   const gitLocalTagExists = deps.gitOps?.localTagExists ?? localTagExists;
   const gitCreateAnnotatedTag = deps.gitOps?.createAnnotatedTag ?? createAnnotatedTag;
   const gitVerifyAnnotatedTag = deps.gitOps?.verifyAnnotatedTag ?? verifyAnnotatedTag;
   const gitPushRefs = deps.gitOps?.pushRefs ?? pushRefs;
+
+  if (!SHA_40_LOWER_RE.test(row.acceptedHeadSha)) {
+    throw new ShipError("Accepted release head SHA is invalid.", 409);
+  }
 
   const remotes = await gitRemoteUrls(project.localPath, "origin");
   assertOriginMatchesRecorded(remotes, targetUrl);
@@ -1028,6 +1034,28 @@ export async function retryPush(
   if (project.profile !== "work") {
     if (!row.mergeSha || !SHA_40_LOWER_RE.test(row.mergeSha)) {
       throw new ShipError("Cannot retry push: missing recorded merge SHA.", 409);
+    }
+    const onDefaultBranch = await gitIsAncestor(
+      project.localPath,
+      row.mergeSha,
+      `refs/heads/${defaultBranch}`,
+    );
+    if (!onDefaultBranch) {
+      throw new ShipError(
+        `Cannot retry push: recorded merge commit is no longer on local '${defaultBranch}'.`,
+        409,
+      );
+    }
+    const containsAccepted = await gitIsAncestor(
+      project.localPath,
+      row.acceptedHeadSha,
+      row.mergeSha,
+    );
+    if (!containsAccepted) {
+      throw new ShipError(
+        "Cannot retry push: recorded merge commit does not contain the accepted release commit.",
+        409,
+      );
     }
     const tagName = row.tagName || row.version;
     if (!(await gitLocalTagExists(project.localPath, tagName))) {
@@ -1039,8 +1067,26 @@ export async function retryPush(
         .run();
     }
     await assertVerifiedAnnotatedTag(gitVerifyAnnotatedTag, project.localPath, tagName, row.mergeSha);
-  } else if (row.mergeSha) {
-    throw new ShipError("Unexpected merge SHA on Work release.", 409);
+  } else {
+    if (row.mergeSha) {
+      throw new ShipError("Unexpected merge SHA on Work release.", 409);
+    }
+    const gate = await getReleaseGate(deps.db, project, {
+      dataDir: deps.dataDir,
+      execGit: gitExec,
+    });
+    if (gate.version !== row.version || !gate.headSha || gate.headSha !== row.acceptedHeadSha) {
+      throw new ShipError(
+        "Release branch head moved after acceptance; accept the new head before retrying push.",
+        409,
+      );
+    }
+    if (gate.status !== "pass") {
+      throw new ShipError(
+        gate.blockedReason || `Release gate is no longer passing (status: ${gate.status}).`,
+        409,
+      );
+    }
   }
 
   // Acquire shipping lock atomically.
