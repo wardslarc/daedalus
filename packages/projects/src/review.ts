@@ -9,10 +9,13 @@ import { dirname, join, resolve } from "node:path";
 import { and, desc, eq } from "drizzle-orm";
 import type { DaedalusDb } from "@daedalus/db";
 import {
+  gateFindings,
   inbox,
   reviewAcks,
   reviews,
   runs,
+  sectestFindings,
+  securityTests,
   shapingState,
   tasks,
 } from "@daedalus/db";
@@ -1094,6 +1097,56 @@ export async function approveTask(
       db.delete(reviewAcks).where(eq(reviewAcks.taskId, task.id)).run();
     } catch {
       // ignore
+    }
+
+    // Save proof-based security test if this task was a fix task for a sectest finding (T6.9c, ADR 0028)
+    const linkedGateFindings = db
+      .select()
+      .from(gateFindings)
+      .where(eq(gateFindings.fixTaskId, task.id))
+      .all();
+
+    for (const gf of linkedGateFindings) {
+      if (gf.sectestFindingId !== null) {
+        const sf = db
+          .select()
+          .from(sectestFindings)
+          .where(eq(sectestFindings.id, gf.sectestFindingId))
+          .get();
+        if (sf) {
+          const existingSaved = db
+            .select()
+            .from(securityTests)
+            .where(
+              and(
+                eq(securityTests.projectId, project.id),
+                eq(securityTests.sectestFindingId, sf.id),
+              ),
+            )
+            .get();
+          if (!existingSaved) {
+            const proofHash = createHash("sha256")
+              .update(JSON.stringify(sf.proof))
+              .digest("hex");
+            db.insert(securityTests)
+              .values({
+                projectId: project.id,
+                name: sf.title,
+                path: `proof:sectest:${sf.id}`,
+                sha256: proofHash,
+                command: "",
+                kind: "proof",
+                proof: sf.proof,
+                sectestFindingId: sf.id,
+              })
+              .run();
+          }
+        }
+        db.update(gateFindings)
+          .set({ state: "resolved" })
+          .where(eq(gateFindings.id, gf.id))
+          .run();
+      }
     }
 
     if (branchMoved) {

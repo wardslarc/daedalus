@@ -6,15 +6,17 @@
  */
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { desc, eq } from "drizzle-orm";
+import { and, desc, eq } from "drizzle-orm";
 import { effectiveGeminiAllowed, rulesFor } from "@daedalus/core/profiles";
 import type {
+  DaedalusDb,
   SectestArea,
   SectestBudgets,
   SectestChecklistItem,
 } from "@daedalus/db";
 import {
   SECTEST_AREAS,
+  gateFindings,
   projects,
   sectestExchanges,
   sectestFindings,
@@ -22,11 +24,12 @@ import {
   shapingState,
   uatAppConfig,
 } from "@daedalus/db";
-import type {
-  AgentSession,
-  SessionManager,
-  SessionMcpServer,
-  SessionProject,
+import {
+  redact,
+  type AgentSession,
+  type SessionManager,
+  type SessionMcpServer,
+  type SessionProject,
 } from "@daedalus/providers";
 import {
   DEFAULT_SECTEST_BUDGETS,
@@ -82,6 +85,31 @@ export function pickSectestProviders(
   };
 }
 
+/**
+ * Pick the provider for retesting a reproduced finding (T6.9c, ADR 0028).
+ * Uses the other provider (claude <-> antigravity) when Gemini is allowed and
+ * available; Work profile strictly uses a second claude session.
+ */
+export function pickRetestProvider(
+  project: { profile: string; geminiAllowed: boolean },
+  availableProviderIds: readonly string[],
+  foundByProvider: string,
+): string {
+  rulesFor(project.profile);
+  const hasClaude = availableProviderIds.includes("claude");
+  if (!hasClaude) {
+    throw new SectestError("Claude provider is required for security testing.", 409);
+  }
+  if (project.profile === "work") {
+    return "claude";
+  }
+  const hasAntigravity = availableProviderIds.includes("antigravity");
+  if (effectiveGeminiAllowed({ name: "", ...project }) && hasAntigravity) {
+    return foundByProvider === "claude" ? "antigravity" : "claude";
+  }
+  return "claude";
+}
+
 export type SecurityTestPreview = {
   defaultBudgets: SectestBudgets;
   maxBudgets: SectestBudgets;
@@ -104,7 +132,7 @@ export type SectestOrchestratorDeps = SectestDeps & {
   areas?: readonly SectestArea[];
   promptTimeoutMs?: number;
   onSessionStarted?: (info: {
-    role: "planner" | "worker";
+    role: "planner" | "worker" | "retest";
     area?: SectestArea;
     providerId: string;
     session: AgentSession;
@@ -303,6 +331,123 @@ function buildWorkerPrompt(area: SectestArea, items: readonly string[]): string 
   ].join("\n");
 }
 
+function buildRetestPrompt(finding: typeof sectestFindings.$inferSelect): string {
+  return [
+    "[Sectest retest]",
+    `Finding #${finding.id} (${finding.severity}, area: ${finding.area}, found by: ${finding.foundByProvider})`,
+    `Title: ${finding.title}`,
+    `Detail: ${finding.detail}`,
+    `Proof: ${JSON.stringify(finding.proof)}`,
+    "",
+    "Retest this finding against the throwaway localhost instance using ONLY Daedalus's MCP tools (http_request, get_exchange, list_routes).",
+    "Do NOT use shell, file writes, or external network fetches (they are denied).",
+    "Return a JSON block indicating whether you independently confirm the vulnerability:",
+    "```json",
+    '{"confirmed": true, "notes": "..."}',
+    "```",
+  ].join("\n");
+}
+
+export function parseRetestDecision(text: string): { confirmed: boolean; notes?: string } {
+  const fenceMatch = /```(?:json)?\s*([\s\S]*?)```/i.exec(text);
+  const candidate = (fenceMatch ? fenceMatch[1]! : text).trim();
+  if (!candidate) {
+    return { confirmed: false };
+  }
+  try {
+    const parsed = JSON.parse(candidate) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const obj = parsed as { confirmed?: unknown; notes?: unknown };
+      const confirmed = obj.confirmed === true;
+      const notes =
+        typeof obj.notes === "string" && obj.notes.trim().length > 0
+          ? redact(obj.notes.trim()).slice(0, 1000)
+          : undefined;
+      return { confirmed, ...(notes ? { notes } : {}) };
+    }
+  } catch {
+    // Fall through to plausible when reply is not valid JSON.
+  }
+  return { confirmed: false };
+}
+
+function mapSectestSeverityToGate(
+  severity: "critical" | "high" | "medium" | "low",
+): "critical" | "high" | "moderate" | "low" {
+  return severity === "medium" ? "moderate" : severity;
+}
+
+/**
+ * Sync findings from a security test run into `gate_findings` (`check = "security-tests"`).
+ * Per ADR 0028, agent security findings are non-blocking and resolved via owner outcomes.
+ */
+export function syncSectestFindingsToGate(db: DaedalusDb, runId: number): void {
+  const findings = db
+    .select()
+    .from(sectestFindings)
+    .where(eq(sectestFindings.runId, runId))
+    .all();
+
+  for (const f of findings) {
+    const fingerprint = `sectest:${f.id}`;
+    const firstReq = f.proof.requests[0];
+    const location = firstReq ? `${firstReq.method} ${firstReq.path}` : f.area;
+    const statusLabel = f.retestedByProvider
+      ? `${f.status} (retested by ${f.retestedByProvider})`
+      : f.status;
+    const detailLines = [
+      `Status: ${statusLabel} · Area: ${f.area} · Found by: ${f.foundByProvider}`,
+      f.detail,
+    ];
+    if (f.retestNotes) {
+      detailLines.push(`Retest notes: ${f.retestNotes}`);
+    }
+    const detail = redact(detailLines.join("\n"));
+    const severity = mapSectestSeverityToGate(f.severity);
+
+    const existing = db
+      .select()
+      .from(gateFindings)
+      .where(
+        and(
+          eq(gateFindings.projectId, f.projectId),
+          eq(gateFindings.releaseVersion, f.releaseVersion),
+          eq(gateFindings.fingerprint, fingerprint),
+        ),
+      )
+      .get();
+
+    if (existing) {
+      db.update(gateFindings)
+        .set({
+          severity,
+          title: f.title,
+          detail,
+          location,
+          sectestFindingId: f.id,
+        })
+        .where(eq(gateFindings.id, existing.id))
+        .run();
+    } else {
+      db.insert(gateFindings)
+        .values({
+          projectId: f.projectId,
+          releaseVersion: f.releaseVersion,
+          check: "security-tests",
+          fingerprint,
+          severity,
+          title: f.title,
+          detail,
+          location,
+          blocking: false,
+          state: "open",
+          sectestFindingId: f.id,
+        })
+        .run();
+    }
+  }
+}
+
 export type SecurityTestRunResult = {
   run: typeof sectestRuns.$inferSelect;
   findings: (typeof sectestFindings.$inferSelect)[];
@@ -364,7 +509,7 @@ export async function startSecurityTest(
   const runAgentTurn = async (
     providerId: string,
     promptText: string,
-    role: "planner" | "worker",
+    role: "planner" | "worker" | "retest",
     area?: SectestArea,
   ): Promise<string> => {
     if (!isRunStillActive()) return "";
@@ -430,9 +575,66 @@ export async function startSecurityTest(
           entry.area,
         );
       }
+
+      // Phase 3: Other-provider confirmation (T6.9c, ADR 0028)
+      const reproducedFindings = deps.db
+        .select()
+        .from(sectestFindings)
+        .where(
+          and(
+            eq(sectestFindings.runId, runId),
+            eq(sectestFindings.status, "reproduced"),
+          ),
+        )
+        .all();
+
+      for (const finding of reproducedFindings) {
+        if (!isRunStillActive()) break;
+        const retestProvider = pickRetestProvider(
+          project,
+          available,
+          finding.foundByProvider,
+        );
+        try {
+          const reply = await runAgentTurn(
+            retestProvider,
+            buildRetestPrompt(finding),
+            "retest",
+            finding.area,
+          );
+          if (!isRunStillActive()) break;
+          const decision = parseRetestDecision(reply);
+          deps.db
+            .update(sectestFindings)
+            .set({
+              status: decision.confirmed ? "confirmed" : "plausible",
+              retestedByProvider: retestProvider,
+              ...(decision.notes ? { retestNotes: decision.notes } : {}),
+            })
+            .where(eq(sectestFindings.id, finding.id))
+            .run();
+        } catch (err) {
+          if (!isRunStillActive()) break;
+          const errMsg = err instanceof Error ? err.message : String(err);
+          deps.db
+            .update(sectestFindings)
+            .set({
+              status: "plausible",
+              retestedByProvider: retestProvider,
+              retestNotes: redact(errMsg).slice(0, 1000),
+            })
+            .where(eq(sectestFindings.id, finding.id))
+            .run();
+        }
+      }
     } catch (err) {
       runError = err instanceof Error ? err.message : String(err);
     } finally {
+      try {
+        syncSectestFindingsToGate(deps.db, runId);
+      } catch {
+        // ignore sync errors during teardown
+      }
       await completeSecurityTestRun(
         deps,
         projectId,

@@ -1099,6 +1099,19 @@ export default function ReleaseGatePage() {
                 status={gate.checks?.securityTests?.status}
                 detail={gate.checks?.securityTests?.detail}
               />
+              {gate.savedSecurityTests && gate.savedSecurityTests.length > 0 && (
+                <div className="release-check-row">
+                  <span>
+                    <strong>Saved tests ({gate.savedSecurityTests.length}):</strong>{" "}
+                    {gate.savedSecurityTests.map((st, idx) => (
+                      <span key={st.id}>
+                        {idx > 0 ? ", " : ""}
+                        <code>[{st.kind}]</code> {st.name}
+                      </span>
+                    ))}
+                  </span>
+                </div>
+              )}
               <CheckRow
                 name="Ship checklist"
                 status={gate.checks?.checklist?.status}
@@ -1177,7 +1190,9 @@ export default function ReleaseGatePage() {
                     <span>
                       <strong>Latest run #{sectestState.latestRun.id}:</strong>{" "}
                       {sectestState.latestRun.status} ({sectestState.exchangeCount} exchanges,{" "}
-                      {sectestState.findings.length} reproduced findings)
+                      {sectestState.findings.length} findings:{" "}
+                      {sectestState.findings.filter((f) => f.status === "confirmed").length} confirmed,{" "}
+                      {sectestState.findings.filter((f) => f.status === "plausible").length} plausible)
                       {sectestState.latestRun.error ? ` — ${sectestState.latestRun.error}` : ""}
                     </span>
                   </div>
@@ -1185,8 +1200,21 @@ export default function ReleaseGatePage() {
                 {sectestState.findings.map((f) => (
                   <div key={f.id} className="release-check-row">
                     <span>
-                      [{f.severity}] <strong>{f.title}</strong> ({f.area}, {f.status}, by{" "}
-                      {f.foundByProvider})
+                      [{f.severity}] <strong>{f.title}</strong> ({f.area},{" "}
+                      <span
+                        className={`finding-badge ${
+                          f.status === "confirmed"
+                            ? "uat-mark-badge-fail"
+                            : f.status === "plausible"
+                              ? "uat-mark-badge-retest"
+                              : "finding-state-badge"
+                        }`}
+                      >
+                        {f.status}
+                      </span>
+                      , found by {f.foundByProvider}
+                      {f.retestedByProvider ? `, retested by ${f.retestedByProvider}` : ""})
+                      {f.retestNotes ? ` — ${f.retestNotes}` : ""}
                     </span>
                   </div>
                 ))}
@@ -2375,10 +2403,16 @@ export default function ReleaseGatePage() {
               <p className="review-muted-text">No findings reported for this release.</p>
             ) : (
               <div className="release-findings-list">
-                {gate.findings.map((f) => (
+                {gate.findings.map((f) => {
+                  const linkedSectest =
+                    f.sectestFindingId != null
+                      ? sectestState?.findings.find((sf) => sf.id === f.sectestFindingId)
+                      : undefined;
+                  return (
                   <FindingCard
                     key={f.id}
                     finding={f}
+                    sectestStatus={linkedSectest?.status}
                     activeDialog={activeDialog}
                     onOpenDialog={(type) =>
                       setActiveDialog({
@@ -2396,7 +2430,8 @@ export default function ReleaseGatePage() {
                     makingCr={makingCrId === f.id}
                     onMakeChangeRequest={() => handleMakeChangeRequest(f.id)}
                   />
-                ))}
+                  );
+                })}
               </div>
             )}
           </section>
@@ -2526,6 +2561,7 @@ function CheckRow({
 
 function FindingCard({
   finding,
+  sectestStatus,
   activeDialog,
   onOpenDialog,
   onCloseDialog,
@@ -2535,6 +2571,7 @@ function FindingCard({
   onMakeChangeRequest,
 }: {
   finding: FindingItem;
+  sectestStatus?: "reproduced" | "confirmed" | "plausible";
   activeDialog: {
     findingId: number;
     type: "fix" | "accept" | "defer";
@@ -2566,6 +2603,19 @@ function FindingCard({
             {finding.severity}
           </span>
           <span className="finding-badge finding-check-badge">{finding.check}</span>
+          {sectestStatus && (
+            <span
+              className={`finding-badge ${
+                sectestStatus === "confirmed"
+                  ? "uat-mark-badge-fail"
+                  : sectestStatus === "plausible"
+                    ? "uat-mark-badge-retest"
+                    : "finding-state-badge"
+              }`}
+            >
+              {sectestStatus}
+            </span>
+          )}
           {isBlocking && <span className="finding-badge finding-blocking-badge">Blocking</span>}
           <span
             className={`finding-badge ${

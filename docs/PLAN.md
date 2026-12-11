@@ -247,7 +247,7 @@ Status changes go through the T5.2 state machine; review and gate records are se
   pushes or hands off by profile (Personal/Client: push to GitHub; Work: GitLab merge request + Kollab handoff
   checklist). Never force-pushes.
   check: unit + e2e tests with a local bare remote — Ship is refused with an open finding; after Accept, `main` has the merge and tag `v1.0` and the bare remote received them
-- [ ] **T6.9 Security test by agents** — [[SPEC#Security test]], ADR 0013, ADR 0028. Split into:
+- [x] **T6.9 Security test by agents** — [[SPEC#Security test]], ADR 0013, ADR 0028. Split into:
   - [x] **T6.9a Runtime: throwaway instance, scope-locked proxy, Daedalus tools** `[gemini]`
     Instance from the UAT start command on a random 127.0.0.1 port in a temporary worktree; proxy that forwards only
     to that origin with budgets and a redacted exchange log; MCP stdio tool server (`http_request`, `get_exchange`,
@@ -259,7 +259,7 @@ Status changes go through the T5.2 state machine; review and gate records are se
     budgets shown before start, `record_finding` stored only after Daedalus replays the proof with no model.
     check: unit + e2e tests with the fake agent — a finding without proof (or whose proof doesn't reproduce) is not
     stored; a fetch or execute permission request is denied; Work starts only Claude
-  - [ ] **T6.9c Confirmation, decisions and saved security tests** `[gemini]`
+  - [x] **T6.9c Confirmation, decisions and saved security tests** `[gemini]`
     Other-provider retest (confirmed / plausible), findings into `gate_findings` with SPEC#Gate findings outcomes,
     fixed finding's proof saved as a security test the gate replays against a throwaway instance with no model.
     check: unit + e2e tests — a fixed finding's proof runs in the gate with no model and passes only once fixed

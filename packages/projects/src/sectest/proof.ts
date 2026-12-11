@@ -237,6 +237,7 @@ export type ReplayProofOptions = {
 
 export type ReplayProofResult = {
   reproduced: boolean;
+  errored?: boolean;
   lastStatus?: number;
   reason?: string;
 };
@@ -245,11 +246,12 @@ export async function replayProofAgainstFreshInstance(
   opts: ReplayProofOptions,
 ): Promise<ReplayProofResult> {
   if (opts.requests.length === 0) {
-    return { reproduced: false, reason: "Proof has no requests to replay" };
+    return { reproduced: false, errored: true, reason: "Proof has no requests to replay" };
   }
   if (opts.requests.length > SECTEST_PROOF_MAX_REQUESTS) {
     return {
       reproduced: false,
+      errored: true,
       reason: `Proof exceeds maximum ${SECTEST_PROOF_MAX_REQUESTS} requests`,
     };
   }
@@ -301,7 +303,7 @@ export async function replayProofAgainstFreshInstance(
     }
 
     if (!lastResponse) {
-      return { reproduced: false, reason: "No response received during proof replay" };
+      return { reproduced: false, errored: true, reason: "No response received during proof replay" };
     }
 
     const match = matchProofResponse(lastResponse, opts.matcher);
@@ -313,6 +315,7 @@ export async function replayProofAgainstFreshInstance(
   } catch (err) {
     return {
       reproduced: false,
+      errored: true,
       reason: err instanceof Error ? err.message : String(err),
     };
   } finally {

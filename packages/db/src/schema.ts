@@ -331,6 +331,10 @@ export const gateFindings = sqliteTable(
     fixTaskId: integer("fix_task_id").references((): AnySQLiteColumn => tasks.id, {
       onDelete: "set null",
     }),
+    sectestFindingId: integer("sectest_finding_id").references(
+      (): AnySQLiteColumn => sectestFindings.id,
+      { onDelete: "set null" },
+    ),
     decidedAt: text("decided_at"),
     firstSeenRunId: integer("first_seen_run_id").references(() => gateRuns.id, {
       onDelete: "set null",
@@ -367,19 +371,36 @@ export const gateFindings = sqliteTable(
   ],
 );
 
-export const securityTests = sqliteTable("security_tests", {
-  id: integer("id").primaryKey({ autoIncrement: true }),
-  projectId: integer("project_id")
-    .notNull()
-    .references(() => projects.id, { onDelete: "cascade" }),
-  name: text("name").notNull(),
-  path: text("path").notNull(),
-  sha256: text("sha256").notNull(),
-  command: text("command").notNull(),
-  createdAt: text("created_at")
-    .notNull()
-    .default(sql`(CURRENT_TIMESTAMP)`),
-});
+export const securityTests = sqliteTable(
+  "security_tests",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    projectId: integer("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    path: text("path").notNull(),
+    sha256: text("sha256").notNull(),
+    command: text("command").notNull(),
+    kind: text("kind", { enum: ["command", "proof"] })
+      .notNull()
+      .default("command"),
+    proof: text("proof", { mode: "json" }).$type<SectestProof | null>(),
+    sectestFindingId: integer("sectest_finding_id").references(
+      () => sectestFindings.id,
+      { onDelete: "set null" },
+    ),
+    createdAt: text("created_at")
+      .notNull()
+      .default(sql`(CURRENT_TIMESTAMP)`),
+  },
+  (table) => [
+    check(
+      "security_tests_kind_check",
+      sql`${table.kind} in ('command', 'proof')`,
+    ),
+  ],
+);
 
 export const shipChecklistTicks = sqliteTable(
   "ship_checklist_ticks",
@@ -1045,6 +1066,8 @@ export const sectestFindings = sqliteTable(
     title: text("title").notNull(),
     detail: text("detail").notNull(),
     foundByProvider: text("found_by_provider").notNull(),
+    retestedByProvider: text("retested_by_provider"),
+    retestNotes: text("retest_notes"),
     status: text("status", {
       enum: ["reproduced", "confirmed", "plausible"],
     }).notNull(),

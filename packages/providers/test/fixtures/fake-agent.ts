@@ -367,6 +367,44 @@ const app = acp
           await say(client, sid, summaryParts.join(" "));
           break;
         }
+        if (input.startsWith("[Sectest retest]")) {
+          const disagree =
+            process.env.FAKE_SECTEST_RETEST === "disagree" ||
+            input.includes("FAKE:retest-disagree");
+
+          const stdioMcp = sessionMcpServers.find(
+            (s): s is Extract<acp.McpServer, { command: string }> =>
+              Boolean(s && typeof s === "object" && "command" in s && typeof s.command === "string"),
+          );
+
+          if (stdioMcp) {
+            const proofMatch = /^Proof:\s*(\{[^\n]+\})/m.exec(input);
+            if (proofMatch) {
+              try {
+                const proof = JSON.parse(proofMatch[1]!) as {
+                  requests?: Array<{ method?: string; path?: string }>;
+                };
+                const firstReq = proof.requests?.[0];
+                if (firstReq?.method && firstReq?.path) {
+                  await callStdioMcpServer(stdioMcp, [
+                    {
+                      name: "http_request",
+                      arguments: { method: firstReq.method, path: firstReq.path },
+                    },
+                  ]);
+                }
+              } catch {
+                // ignore malformed proof in fixture
+              }
+            }
+          }
+
+          const decision = disagree
+            ? { confirmed: false, notes: "Could not reproduce on independent retest." }
+            : { confirmed: true, notes: "Confirmed via independent retest." };
+          await say(client, sid, `\`\`\`json\n${JSON.stringify(decision)}\n\`\`\``);
+          break;
+        }
         if (input.startsWith("[CR impact]")) {
           if (input.includes("FAKE:bad-json")) {
             await say(client, sid, "No json block here.");

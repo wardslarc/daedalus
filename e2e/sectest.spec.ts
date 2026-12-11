@@ -81,5 +81,14 @@ test.describe("Security test API (T6.9b)", () => {
       maxRequests: 999999,
     });
     expect(startBadBudget.status).toBe(400);
+
+    // Release gate API includes savedSecurityTests array
+    const gateRes = await get(page, `/api/projects/${project.id}/release`);
+    expect(gateRes.status).toBe(200);
+    expect(Array.isArray(gateRes.json.savedSecurityTests)).toBe(true);
+
+    // Release page loads cleanly
+    await page.goto(`/projects/${project.id}/release`);
+    await expect(page.getByText("Stage: Build")).toBeVisible();
   });
 });

@@ -28,6 +28,7 @@ import {
   shapingState,
   shipChecklistTicks,
   tasks,
+  uatAppConfig,
   type GateCheckResult,
   type GateCheckStatus,
   type GateRunChecks,
@@ -46,6 +47,11 @@ import {
 import { getUatState, type UatGateData } from "./uat.js";
 import { getVisualState, type VisualGateData } from "./visual.js";
 import { getChangeRequestGateLine } from "./change-requests.js";
+import {
+  replayProofAgainstFreshInstance,
+  type ReplayProofOptions,
+  type ReplayProofResult,
+} from "./sectest/proof.js";
 
 export class ReleaseGateError extends Error {
   override name = "ReleaseGateError";
@@ -83,6 +89,13 @@ export type ReleaseGateData = {
   visual: VisualGateData;
   changeRequests: GateCheckResult;
   release: typeof releases.$inferSelect | null;
+  savedSecurityTests?: Array<{
+    id: number;
+    name: string;
+    kind: "command" | "proof";
+    path: string;
+    createdAt: string;
+  }>;
 };
 
 export type AuditRunner = (
@@ -97,6 +110,7 @@ export type ReleaseGateDeps = {
   execGit?: typeof execGit;
   auditRunner?: AuditRunner;
   testRunner?: typeof runCheck;
+  replayProof?: (opts: ReplayProofOptions) => Promise<ReplayProofResult>;
   onWorktreeCreated?: (path: string) => void;
 };
 
@@ -809,6 +823,19 @@ export async function getReleaseGate(
         .orderBy(desc(releases.id))
         .get() ?? null);
 
+  const savedSecurityTests = db
+    .select({
+      id: securityTests.id,
+      name: securityTests.name,
+      kind: securityTests.kind,
+      path: securityTests.path,
+      createdAt: securityTests.createdAt,
+    })
+    .from(securityTests)
+    .where(eq(securityTests.projectId, project.id))
+    .orderBy(desc(securityTests.id))
+    .all();
+
   return {
     version: releaseVersion,
     branch: releaseBranch,
@@ -826,6 +853,7 @@ export async function getReleaseGate(
     visual,
     changeRequests: changeRequestsLine,
     release: releaseRow,
+    savedSecurityTests,
   };
 }
 
@@ -1377,10 +1405,91 @@ async function executeGateRun(
       } else {
         let anyTestFailed = false;
         const testRunner = deps.testRunner ?? runCheck;
+        const proofReplayer = deps.replayProof ?? replayProofAgainstFreshInstance;
 
         for (const st of tests) {
-          const filePath = join(worktreeDir, st.path);
           const shortHead = headSha.slice(0, 8);
+
+          if (st.kind === "proof") {
+            if (!st.proof || !Array.isArray(st.proof.requests) || st.proof.requests.length === 0 || !st.proof.matcher) {
+              anyTestFailed = true;
+              reportedFindings.push({
+                check: "security-tests",
+                fingerprint: `security-tests:${st.id}:failed`,
+                severity: "critical",
+                title: `Security test failed: ${st.name}`,
+                detail: "Saved proof is missing or invalid.",
+                location: `${st.path} @ ${shortHead}`,
+                blocking: true,
+              });
+              continue;
+            }
+
+            const appConfig = db
+              .select()
+              .from(uatAppConfig)
+              .where(eq(uatAppConfig.projectId, project.id))
+              .get();
+
+            if (!appConfig) {
+              anyTestFailed = true;
+              reportedFindings.push({
+                check: "security-tests",
+                fingerprint: `security-tests:${st.id}:failed`,
+                severity: "critical",
+                title: `Security test failed: ${st.name}`,
+                detail: "UAT app start command is not configured; cannot replay saved security test proof.",
+                location: `${st.path} @ ${shortHead}`,
+                blocking: true,
+              });
+              continue;
+            }
+
+            try {
+              const replayRes = await proofReplayer({
+                dataDir: deps.dataDir,
+                projectId: project.id,
+                runId,
+                repoPath,
+                headSha,
+                startCommand: appConfig.startCommand,
+                requests: st.proof.requests,
+                matcher: st.proof.matcher,
+                execGit: gitCmd,
+              });
+
+              if (replayRes.errored || replayRes.reproduced) {
+                anyTestFailed = true;
+                const detail = replayRes.errored
+                  ? `Proof replay errored: ${replayRes.reason || "unknown error"}`
+                  : `Vulnerability still reproduces (status ${replayRes.lastStatus ?? "unknown"}).`;
+                reportedFindings.push({
+                  check: "security-tests",
+                  fingerprint: `security-tests:${st.id}:failed`,
+                  severity: "critical",
+                  title: `Security test failed: ${st.name}`,
+                  detail: redact(detail),
+                  location: `${st.path} @ ${shortHead}`,
+                  blocking: true,
+                });
+              }
+            } catch (err) {
+              anyTestFailed = true;
+              const errMsg = err instanceof Error ? err.message : String(err);
+              reportedFindings.push({
+                check: "security-tests",
+                fingerprint: `security-tests:${st.id}:failed`,
+                severity: "critical",
+                title: `Security test failed: ${st.name}`,
+                detail: redact(`Proof replay errored: ${errMsg}`),
+                location: `${st.path} @ ${shortHead}`,
+                blocking: true,
+              });
+            }
+            continue;
+          }
+
+          const filePath = join(worktreeDir, st.path);
 
           if (!existsSync(filePath)) {
             anyTestFailed = true;
@@ -1571,6 +1680,9 @@ async function executeGateRun(
           .all();
 
         for (const o of openCheckFindings) {
+          if (cName === "security-tests" && o.sectestFindingId !== null) {
+            continue;
+          }
           if (!reportedFps.has(o.fingerprint)) {
             db.update(gateFindings)
               .set({ state: "resolved" })
