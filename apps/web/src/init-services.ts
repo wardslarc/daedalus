@@ -6,7 +6,7 @@ import { eq } from "drizzle-orm";
 import { openDb, projects, tasks as tasksTable, shapingState } from "@daedalus/db";
 import { branchExists } from "@daedalus/git";
 import { assertProviderAllowed, effectiveGeminiAllowed, ProfileRuleError, rulesFor, validateProjectSettings } from "@daedalus/core/profiles";
-import { acceptRelease, acceptVisualResult, ackGate, addChangeRequestTask, addUatItemFromSpec, approveMockDoc, approvePlanDoc, approveSpecDoc, approveTask, beginMockSession, beginPlanSession, beginSpecInterview, closeAllReviews, confirmApprovedMock, createChangeRequest, createChangeRequestFromFinding, createProject, decideChangeRequest, decideFinding, discardTask, getChangeRequest, getReleaseGate, getReleaseState, getReview, getShapingState, getUatAppConfig, getUatReplayResults, getVisualState, ImportError, importProject, listChangeRequests, listFolders, listInReviewTasks, listUatScripts, markUatItem, mergeKit, realGitOps, recoverGateRunsOnStartup, recoverImpactRunsOnStartup, recoverReleasesOnStartup, recoverReviewsOnStartup, recoverUatSessionsOnStartup, refreshVerifyStage, rejectVisualResult, resolveUatRecordingPath, resolveVisualFilePath, retireUatScript, retryPush, saveIntakeDoc, sendBack, setChecklistItem, setUatAppConfig, setVisualScreenList, shipRelease, startCrossReview, startGateRun, startImpactRun, startMilestoneRelease, startScriptRecording, startUatSession, startVisualRun, stopAllGateRuns, stopAllImpactRuns, stopAllUatSessions, stopUatSession, syncPlanTasksToDb, TaskRunner, uatScreenshot, type UatDeps } from "@daedalus/projects";
+import { acceptRelease, acceptVisualResult, ackGate, addChangeRequestTask, addUatItemFromSpec, approveMockDoc, approvePlanDoc, approveSpecDoc, approveTask, beginMockSession, beginPlanSession, beginSpecInterview, closeAllReviews, confirmApprovedMock, createChangeRequest, createChangeRequestFromFinding, createProject, decideChangeRequest, decideFinding, discardTask, getChangeRequest, getReleaseGate, getReleaseState, getReview, getShapingState, getUatAppConfig, getUatReplayResults, getVisualState, ImportError, importProject, listChangeRequests, listFolders, listInReviewTasks, listUatScripts, markUatItem, mergeKit, realGitOps, recoverGateRunsOnStartup, recoverImpactRunsOnStartup, recoverReleasesOnStartup, recoverReviewsOnStartup, recoverSecurityTestRunsOnStartup, recoverUatSessionsOnStartup, refreshVerifyStage, rejectVisualResult, resolveUatRecordingPath, resolveVisualFilePath, retireUatScript, retryPush, saveIntakeDoc, sendBack, setChecklistItem, setUatAppConfig, setVisualScreenList, shipRelease, startCrossReview, startGateRun, startImpactRun, startMilestoneRelease, startScriptRecording, startUatSession, startVisualRun, stopAllGateRuns, stopAllImpactRuns, stopAllSecurityTestRuns, stopAllUatSessions, stopUatSession, syncPlanTasksToDb, TaskRunner, uatScreenshot, type UatDeps } from "@daedalus/projects";
 import { loadProviders, repoProvidersFile, SessionManager, syncProviders, type AgentSession } from "@daedalus/providers";
 import { SERVICES_KEY, type PipelineStage, type Services, type ServicesHolder } from "./services.js";
 import { toSessionInfo } from "./ws/channel.js";
@@ -48,6 +48,7 @@ export function initServices({ dataDir, repoRoot, port }: ServicesOptions): Serv
   recoverReviewsOnStartup(db);
   recoverGateRunsOnStartup(db);
   recoverUatSessionsOnStartup(db, dataDir);
+  recoverSecurityTestRunsOnStartup(db, dataDir);
   recoverImpactRunsOnStartup(db);
   recoverReleasesOnStartup(db);
 
@@ -567,6 +568,7 @@ export async function closeServices(): Promise<void> {
       closeAllReviews(services.db),
       stopAllGateRuns(services.db, services.dataDir),
       stopAllUatSessions(services.db, services.dataDir),
+      stopAllSecurityTestRuns(services.db, services.dataDir),
       stopAllImpactRuns(services.db),
     ]);
   } finally {

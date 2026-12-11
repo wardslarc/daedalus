@@ -248,7 +248,7 @@ Status changes go through the T5.2 state machine; review and gate records are se
   checklist). Never force-pushes.
   check: unit + e2e tests with a local bare remote — Ship is refused with an open finding; after Accept, `main` has the merge and tag `v1.0` and the bare remote received them
 - [ ] **T6.9 Security test by agents** — [[SPEC#Security test]], ADR 0013, ADR 0028. Split into:
-  - [ ] **T6.9a Runtime: throwaway instance, scope-locked proxy, Daedalus tools** `[gemini]`
+  - [x] **T6.9a Runtime: throwaway instance, scope-locked proxy, Daedalus tools** `[gemini]`
     Instance from the UAT start command on a random 127.0.0.1 port in a temporary worktree; proxy that forwards only
     to that origin with budgets and a redacted exchange log; MCP stdio tool server (`http_request`, `get_exchange`,
     `list_routes`). No agents yet.

@@ -36,6 +36,10 @@ export * from "./uat-scripts.js";
 export * from "./visual.js";
 export * from "./change-requests.js";
 export * from "./ship.js";
+export * from "./sectest/instance.js";
+export * from "./sectest/proxy.js";
+export * from "./sectest/tools-server.js";
+export * from "./sectest/runs.js";
 
 
 

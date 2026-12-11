@@ -915,6 +915,71 @@ export const releases = sqliteTable(
   ],
 );
 
+export type SectestBudgets = {
+  maxRequests: number;
+  maxSeconds: number;
+  maxBytes: number;
+};
+
+export const sectestRuns = sqliteTable(
+  "sectest_runs",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    projectId: integer("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "cascade" }),
+    releaseVersion: text("release_version").notNull(),
+    headSha: text("head_sha").notNull(),
+    status: text("status", {
+      enum: ["starting", "running", "done", "stopped", "error"],
+    }).notNull(),
+    instancePort: integer("instance_port"),
+    proxyPort: integer("proxy_port"),
+    budgets: text("budgets", { mode: "json" }).$type<SectestBudgets>().notNull(),
+    requestsCount: integer("requests_count").notNull().default(0),
+    bytesCount: integer("bytes_count").notNull().default(0),
+    error: text("error"),
+    startedAt: text("started_at")
+      .notNull()
+      .default(sql`(CURRENT_TIMESTAMP)`),
+    endedAt: text("ended_at"),
+  },
+  (table) => [
+    check(
+      "sectest_runs_status_check",
+      sql`${table.status} in ('starting', 'running', 'done', 'stopped', 'error')`,
+    ),
+    uniqueIndex("sectest_runs_active_project_unique")
+      .on(table.projectId)
+      .where(sql`${table.status} in ('starting', 'running')`),
+  ],
+);
+
+export const sectestExchanges = sqliteTable(
+  "sectest_exchanges",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    runId: integer("run_id")
+      .notNull()
+      .references(() => sectestRuns.id, { onDelete: "cascade" }),
+    seq: integer("seq").notNull(),
+    method: text("method").notNull(),
+    path: text("path").notNull(),
+    requestHeaders: text("request_headers", { mode: "json" }).$type<Record<string, string>>(),
+    requestBody: text("request_body"),
+    status: integer("status"),
+    responseHeaders: text("response_headers", { mode: "json" }).$type<Record<string, string>>(),
+    responseBody: text("response_body"),
+    refusedReason: text("refused_reason"),
+    createdAt: text("created_at")
+      .notNull()
+      .default(sql`(CURRENT_TIMESTAMP)`),
+  },
+  (table) => [
+    unique("sectest_exchanges_run_id_seq_unique").on(table.runId, table.seq),
+  ],
+);
+
 
 
 
