@@ -11,8 +11,19 @@ import type { AddressInfo } from "node:net";
 import { join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { and, desc, eq } from "drizzle-orm";
-import type { DaedalusDb } from "@daedalus/db";
-import { sectestExchanges } from "@daedalus/db";
+import type {
+  DaedalusDb,
+  SectestArea,
+  SectestProof,
+  SectestProofMatcher,
+  SectestProofRequest,
+} from "@daedalus/db";
+import { SECTEST_AREAS, sectestExchanges, sectestFindings } from "@daedalus/db";
+import {
+  SECTEST_PROOF_MAX_REQUESTS,
+  validateProofMatcher,
+  type ReplayProofResult,
+} from "./proof.js";
 import { SECTEST_MAX_BODY_BYTES, redactAndCapBody, redactHeaders } from "./proxy.js";
 
 export const ALLOWED_HTTP_METHODS = [
@@ -164,6 +175,81 @@ export function validateListRoutesArgs(
   return { ok: true, value: {} };
 }
 
+const SECTEST_AREA_SET = new Set<string>(SECTEST_AREAS);
+const SEVERITY_SET = new Set<string>(["critical", "high", "medium", "low"]);
+
+export type ValidatedRecordFindingArgs = {
+  area: SectestArea;
+  severity: "critical" | "high" | "medium" | "low";
+  title: string;
+  detail: string;
+  exchangeIds: number[];
+  matcher: SectestProofMatcher;
+};
+
+export function validateRecordFindingArgs(
+  args: unknown,
+): ValidationResult<ValidatedRecordFindingArgs> {
+  if (!isPlainObject(args)) {
+    return { ok: false, error: "record_finding arguments must be an object" };
+  }
+  const allowedKeys = new Set(["area", "severity", "title", "detail", "exchangeIds", "matcher"]);
+  for (const key of Object.keys(args)) {
+    if (!allowedKeys.has(key)) {
+      return { ok: false, error: `Unknown argument: ${key}` };
+    }
+  }
+  if (typeof args.area !== "string" || !SECTEST_AREA_SET.has(args.area)) {
+    return { ok: false, error: `area must be one of: ${SECTEST_AREAS.join(", ")}` };
+  }
+  if (typeof args.severity !== "string" || !SEVERITY_SET.has(args.severity)) {
+    return { ok: false, error: "severity must be one of: critical, high, medium, low" };
+  }
+  if (typeof args.title !== "string" || args.title.trim().length === 0 || args.title.length > 200) {
+    return { ok: false, error: "title must be a non-empty string (max 200 chars)" };
+  }
+  if (
+    typeof args.detail !== "string" ||
+    args.detail.trim().length === 0 ||
+    args.detail.length > 4000
+  ) {
+    return { ok: false, error: "detail must be a non-empty string (max 4000 chars)" };
+  }
+  if (
+    !Array.isArray(args.exchangeIds) ||
+    args.exchangeIds.length === 0 ||
+    args.exchangeIds.length > SECTEST_PROOF_MAX_REQUESTS
+  ) {
+    return {
+      ok: false,
+      error: `exchangeIds must be a non-empty array of 1..${SECTEST_PROOF_MAX_REQUESTS} positive integer exchange IDs`,
+    };
+  }
+  const exchangeIds: number[] = [];
+  for (const id of args.exchangeIds) {
+    if (typeof id !== "number" || !Number.isInteger(id) || id < 1) {
+      return { ok: false, error: "Every entry in exchangeIds must be a positive integer" };
+    }
+    exchangeIds.push(id);
+  }
+  const matcherCheck = validateProofMatcher(args.matcher);
+  if (!matcherCheck.ok) {
+    return matcherCheck;
+  }
+
+  return {
+    ok: true,
+    value: {
+      area: args.area as SectestArea,
+      severity: args.severity as "critical" | "high" | "medium" | "low",
+      title: args.title.trim(),
+      detail: args.detail.trim(),
+      exchangeIds,
+      matcher: matcherCheck.value,
+    },
+  };
+}
+
 export type DiscoveredRoute = {
   method?: string;
   path: string;
@@ -305,15 +391,23 @@ export function discoverRoutes(worktreeDir: string): DiscoveredRoute[] {
 
 export type RegisteredSectestRun = {
   runId: number;
+  projectId?: number;
+  releaseVersion?: string;
   token: string;
   proxyPort: number;
   worktreeDir: string;
   db: DaedalusDb;
+  currentProvider?: string;
+  replayProof?: (
+    requests: readonly SectestProofRequest[],
+    matcher: SectestProofMatcher,
+  ) => Promise<ReplayProofResult>;
 };
 
 export type SectestControlServerHandle = {
   port: number;
   registerRun: (run: RegisteredSectestRun) => void;
+  setRunProvider: (runId: number, providerId: string) => void;
   unregisterRun: (runId: number) => void;
   stop: () => Promise<void>;
 };
@@ -442,6 +536,10 @@ function readJsonBody(
 
 export async function startSectestControlServer(): Promise<SectestControlServerHandle> {
   const registeredRuns = new Map<number, RegisteredSectestRun>();
+  // Keep raw replayable request specs per exchange id in memory for the duration of the run
+  // (cleared on unregisterRun/stop) so proof replay can faithfully replay auth/cookie headers
+  // while the DB exchange log stays redacted.
+  const rawRequestsByRun = new Map<number, Map<number, SectestProofRequest>>();
 
   const server = http.createServer(async (req, res) => {
     const sendJson = (status: number, payload: unknown) => {
@@ -460,9 +558,10 @@ export async function startSectestControlServer(): Promise<SectestControlServerH
       return;
     }
 
-    const match = /^\/sectest\/runs\/([1-9]\d*)\/tools\/(http_request|get_exchange|list_routes)$/.exec(
-      req.url ?? "",
-    );
+    const match =
+      /^\/sectest\/runs\/([1-9]\d*)\/tools\/(http_request|get_exchange|list_routes|record_finding)$/.exec(
+        req.url ?? "",
+      );
     if (!match) {
       sendJson(404, { error: "Not found" });
       return;
@@ -502,6 +601,20 @@ export async function startSectestControlServer(): Promise<SectestControlServerH
           .orderBy(desc(sectestExchanges.seq))
           .limit(1)
           .get();
+
+        if (latest) {
+          let runMap = rawRequestsByRun.get(run.runId);
+          if (!runMap) {
+            runMap = new Map();
+            rawRequestsByRun.set(run.runId, runMap);
+          }
+          runMap.set(latest.id, {
+            method: v.value.method,
+            path: v.value.path,
+            ...(Object.keys(v.value.headers).length > 0 ? { headers: { ...v.value.headers } } : {}),
+            ...(v.value.body !== undefined ? { body: v.value.body } : {}),
+          });
+        }
 
         sendJson(200, {
           ok: true,
@@ -559,6 +672,101 @@ export async function startSectestControlServer(): Promise<SectestControlServerH
       return;
     }
 
+    if (toolName === "record_finding") {
+      const v = validateRecordFindingArgs(argsObj);
+      if (!v.ok) {
+        sendJson(400, { error: v.error });
+        return;
+      }
+      if (!run.replayProof || run.projectId === undefined || !run.releaseVersion) {
+        sendJson(409, { error: "Proof replay is not configured for this run" });
+        return;
+      }
+
+      const rawMap = rawRequestsByRun.get(run.runId);
+      const replayRequests: SectestProofRequest[] = [];
+      const storedRequests: SectestProofRequest[] = [];
+
+      for (const exId of v.value.exchangeIds) {
+        const row = run.db
+          .select()
+          .from(sectestExchanges)
+          .where(and(eq(sectestExchanges.runId, run.runId), eq(sectestExchanges.id, exId)))
+          .get();
+        if (!row) {
+          sendJson(400, { error: `Exchange ${exId} not found in run ${run.runId}` });
+          return;
+        }
+        if (row.refusedReason !== null) {
+          sendJson(400, {
+            error: `Exchange ${exId} was refused by the proxy (${row.refusedReason}) and cannot be used as proof`,
+          });
+          return;
+        }
+        const rawReq = rawMap?.get(exId);
+        if (rawReq) {
+          replayRequests.push(rawReq);
+        } else {
+          replayRequests.push({
+            method: row.method,
+            path: row.path,
+            ...(row.requestHeaders ? { headers: row.requestHeaders } : {}),
+            ...(row.requestBody !== null ? { body: row.requestBody } : {}),
+          });
+        }
+        // Stored proof uses redacted headers/body from the exchange row so secrets are never persisted.
+        storedRequests.push({
+          method: row.method,
+          path: row.path,
+          ...(row.requestHeaders ? { headers: row.requestHeaders } : {}),
+          ...(row.requestBody !== null ? { body: row.requestBody } : {}),
+        });
+      }
+
+      const replayResult = await run.replayProof(replayRequests, v.value.matcher);
+      if (!replayResult.reproduced) {
+        sendJson(422, {
+          ok: false,
+          stored: false,
+          error: replayResult.reason || "Proof did not reproduce against a fresh instance",
+        });
+        return;
+      }
+
+      const proof: SectestProof = {
+        exchangeIds: v.value.exchangeIds,
+        requests: storedRequests,
+        matcher: v.value.matcher,
+      };
+      const inserted = run.db
+        .insert(sectestFindings)
+        .values({
+          runId: run.runId,
+          projectId: run.projectId,
+          releaseVersion: run.releaseVersion,
+          area: v.value.area,
+          severity: v.value.severity,
+          title: v.value.title,
+          detail: v.value.detail,
+          foundByProvider: run.currentProvider || "claude",
+          status: "reproduced",
+          proof,
+          replayedAt: new Date().toISOString(),
+        })
+        .returning()
+        .get();
+
+      sendJson(200, {
+        ok: true,
+        result: {
+          stored: true,
+          findingId: inserted.id,
+          status: inserted.status,
+        },
+      });
+      return;
+    }
+
     sendJson(404, { error: "Unknown tool" });
   });
 
@@ -580,12 +788,21 @@ export async function startSectestControlServer(): Promise<SectestControlServerH
     port,
     registerRun: (run) => {
       registeredRuns.set(run.runId, run);
+      rawRequestsByRun.set(run.runId, new Map());
+    },
+    setRunProvider: (runId, providerId) => {
+      const existing = registeredRuns.get(runId);
+      if (existing) {
+        existing.currentProvider = providerId;
+      }
     },
     unregisterRun: (runId) => {
       registeredRuns.delete(runId);
+      rawRequestsByRun.delete(runId);
     },
     stop: async () => {
       registeredRuns.clear();
+      rawRequestsByRun.clear();
       await new Promise<void>((resolve) => {
         server.closeAllConnections?.();
         server.close(() => resolve());

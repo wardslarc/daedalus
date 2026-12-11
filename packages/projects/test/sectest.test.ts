@@ -666,7 +666,7 @@ if (mode === "silent") {
         const toolNames = (listRes.result as { tools: Array<{ name: string }> }).tools.map(
           (t) => t.name,
         );
-        expect(toolNames).toEqual(["http_request", "get_exchange", "list_routes"]);
+        expect(toolNames).toEqual(["http_request", "get_exchange", "list_routes", "record_finding"]);
 
         // Refused inputs
         for (const badArgs of [

@@ -5,8 +5,8 @@
  * handlers reach them through this object on globalThis (Symbol.for key, so it also
  * survives Next's dev reloads).
  */
-import type { DaedalusDb, gateFindings, projects, releases, tasks, uatAppConfig, uatItems, uatMarks, uatReplayRuns, uatScripts, uatSessions, visualReferences } from "@daedalus/db";
-import type { AcceptVisualResultInput, AddChangeRequestTaskInput, ApprovedMockInfo, ApproveMockInput, ApprovePlanInput, ApproveSpecInput, BrowseResult, ChangeRequestWithTasks, ConfirmApprovedMockInput, CreateChangeRequestInput, CreateInput, createProject, DecideChangeRequestInput, ImportInput, importProject, MarkUatItemInput, mergeKit, MilestoneState, MockApproval, ParsedMilestone, PipelineTask, RejectVisualResultInput, ReleaseGateData, ReleaseShipState, ReviewData, RunTaskResult, SaveIntakeInput, ShapingState, StartMilestoneInput, StartRecordingTarget, TaskRunner, UatDeps, UatRecordingState, UatReplayResultItem, UatScriptInfo, VisualGateData, VisualResultItem, VisualScreen, VisualScreenInput } from "@daedalus/projects";
+import type { DaedalusDb, gateFindings, projects, releases, SectestBudgets, sectestRuns, tasks, uatAppConfig, uatItems, uatMarks, uatReplayRuns, uatScripts, uatSessions, visualReferences } from "@daedalus/db";
+import type { AcceptVisualResultInput, AddChangeRequestTaskInput, ApprovedMockInfo, ApproveMockInput, ApprovePlanInput, ApproveSpecInput, BrowseResult, ChangeRequestWithTasks, ConfirmApprovedMockInput, CreateChangeRequestInput, CreateInput, createProject, DecideChangeRequestInput, ImportInput, importProject, MarkUatItemInput, mergeKit, MilestoneState, MockApproval, ParsedMilestone, PipelineTask, RejectVisualResultInput, ReleaseGateData, ReleaseShipState, ReviewData, RunTaskResult, SaveIntakeInput, SecurityTestState, ShapingState, StartMilestoneInput, StartRecordingTarget, TaskRunner, UatDeps, UatRecordingState, UatReplayResultItem, UatScriptInfo, VisualGateData, VisualResultItem, VisualScreen, VisualScreenInput } from "@daedalus/projects";
 import type { ProfileRules } from "@daedalus/core/profiles";
 import type { TaskStatus } from "@daedalus/core/task-state";
 import type { ProviderEntry, SessionManager } from "@daedalus/providers";
@@ -262,6 +262,12 @@ export type Services = SessionServices & {
   shipRelease(projectId: number, input?: { localOnly?: boolean }): Promise<typeof releases.$inferSelect>;
   /** Retry a failed remote push without re-merging (T6.8). */
   retryPush(projectId: number): Promise<typeof releases.$inferSelect>;
+  /** Get security test preview (budgets, providers), latest run, and reproduced findings (T6.9b). */
+  getSecurityTestState(projectId: number): Promise<SecurityTestState>;
+  /** Start an agent security test run on the throwaway instance (T6.9b). */
+  startSecurityTest(projectId: number, budgets?: Partial<SectestBudgets>): Promise<typeof sectestRuns.$inferSelect>;
+  /** Stop an active security test run (T6.9b). */
+  stopSecurityTest(projectId: number): Promise<typeof sectestRuns.$inferSelect>;
 };
 
 export type SessionServices = {

@@ -6,7 +6,7 @@ import { eq } from "drizzle-orm";
 import { openDb, projects, tasks as tasksTable, shapingState } from "@daedalus/db";
 import { branchExists } from "@daedalus/git";
 import { assertProviderAllowed, effectiveGeminiAllowed, ProfileRuleError, rulesFor, validateProjectSettings } from "@daedalus/core/profiles";
-import { acceptRelease, acceptVisualResult, ackGate, addChangeRequestTask, addUatItemFromSpec, approveMockDoc, approvePlanDoc, approveSpecDoc, approveTask, beginMockSession, beginPlanSession, beginSpecInterview, closeAllReviews, confirmApprovedMock, createChangeRequest, createChangeRequestFromFinding, createProject, decideChangeRequest, decideFinding, discardTask, getChangeRequest, getReleaseGate, getReleaseState, getReview, getShapingState, getUatAppConfig, getUatReplayResults, getVisualState, ImportError, importProject, listChangeRequests, listFolders, listInReviewTasks, listUatScripts, markUatItem, mergeKit, realGitOps, recoverGateRunsOnStartup, recoverImpactRunsOnStartup, recoverReleasesOnStartup, recoverReviewsOnStartup, recoverSecurityTestRunsOnStartup, recoverUatSessionsOnStartup, refreshVerifyStage, rejectVisualResult, resolveUatRecordingPath, resolveVisualFilePath, retireUatScript, retryPush, saveIntakeDoc, sendBack, setChecklistItem, setUatAppConfig, setVisualScreenList, shipRelease, startCrossReview, startGateRun, startImpactRun, startMilestoneRelease, startScriptRecording, startUatSession, startVisualRun, stopAllGateRuns, stopAllImpactRuns, stopAllSecurityTestRuns, stopAllUatSessions, stopUatSession, syncPlanTasksToDb, TaskRunner, uatScreenshot, type UatDeps } from "@daedalus/projects";
+import { acceptRelease, acceptVisualResult, ackGate, addChangeRequestTask, addUatItemFromSpec, approveMockDoc, approvePlanDoc, approveSpecDoc, approveTask, beginMockSession, beginPlanSession, beginSpecInterview, closeAllReviews, confirmApprovedMock, createChangeRequest, createChangeRequestFromFinding, createProject, decideChangeRequest, decideFinding, discardTask, getChangeRequest, getReleaseGate, getReleaseState, getReview, getSecurityTestState, getShapingState, getUatAppConfig, getUatReplayResults, getVisualState, ImportError, importProject, listChangeRequests, listFolders, listInReviewTasks, listUatScripts, markUatItem, mergeKit, realGitOps, recoverGateRunsOnStartup, recoverImpactRunsOnStartup, recoverReleasesOnStartup, recoverReviewsOnStartup, recoverSecurityTestRunsOnStartup, recoverUatSessionsOnStartup, refreshVerifyStage, rejectVisualResult, resolveUatRecordingPath, resolveVisualFilePath, retireUatScript, retryPush, saveIntakeDoc, sendBack, setChecklistItem, setUatAppConfig, setVisualScreenList, shipRelease, startCrossReview, startGateRun, startImpactRun, startMilestoneRelease, startScriptRecording, startSecurityTest, startUatSession, startVisualRun, stopAllGateRuns, stopAllImpactRuns, stopAllSecurityTestRuns, stopAllUatSessions, stopSecurityTestRun, stopUatSession, syncPlanTasksToDb, TaskRunner, uatScreenshot, type UatDeps } from "@daedalus/projects";
 import { loadProviders, repoProvidersFile, SessionManager, syncProviders, type AgentSession } from "@daedalus/providers";
 import { SERVICES_KEY, type PipelineStage, type Services, type ServicesHolder } from "./services.js";
 import { toSessionInfo } from "./ws/channel.js";
@@ -551,6 +551,26 @@ export function initServices({ dataDir, repoRoot, port }: ServicesOptions): Serv
     acceptRelease: async (projectId, input) => acceptRelease({ db, dataDir }, projectId, input),
     shipRelease: async (projectId, input) => shipRelease({ db, dataDir }, projectId, input),
     retryPush: async (projectId) => retryPush({ db, dataDir }, projectId),
+    getSecurityTestState: async (projectId) =>
+      getSecurityTestState(
+        { db, availableProviders: providers.map((p) => p.id) },
+        projectId,
+      ),
+    startSecurityTest: async (projectId, budgets) => {
+      const started = await startSecurityTest(
+        {
+          db,
+          dataDir,
+          sessions,
+          availableProviders: providers.map((p) => p.id),
+        },
+        projectId,
+        budgets,
+      );
+      started.done.catch(() => undefined);
+      return started.run;
+    },
+    stopSecurityTest: async (projectId) => stopSecurityTestRun({ db, dataDir }, projectId),
   };
   holder[SERVICES_KEY] = services;
   return services;

@@ -344,6 +344,67 @@ describe("PermissionPolicy: read-only", () => {
     s.respondPermission(req.requestId, req.options.find((o) => o.kind === "allow_once")!.optionId);
     expect(text(await done)).toBe("allowed");
   });
+
+  it("tools-only policy denies fetch, execute, edit, think, and outside-worktree reads, while allowing inside-worktree read/search", async () => {
+    const p = project();
+    const s = await make().start(p, "claude", { permissionPolicy: "tools-only" });
+    expect(s.policy).toBe("tools-only");
+
+    // Denied: fetch
+    let done = waitFor(s, (e) => e.type === "turn_end");
+    await s.prompt("permission-kind fetch");
+    expect(text(await done)).toBe("denied");
+
+    // Denied: execute
+    done = waitFor(s, (e) => e.type === "turn_end");
+    await s.prompt("permission-kind execute");
+    expect(text(await done)).toBe("denied");
+
+    // Denied: edit
+    done = waitFor(s, (e) => e.type === "turn_end");
+    await s.prompt("permission-kind edit");
+    expect(text(await done)).toBe("denied");
+
+    // Denied: think
+    done = waitFor(s, (e) => e.type === "turn_end");
+    await s.prompt("permission-kind think");
+    expect(text(await done)).toBe("denied");
+
+    // Denied: read outside session folder
+    done = waitFor(s, (e) => e.type === "turn_end");
+    await s.prompt("permission-kind read /etc/passwd");
+    expect(text(await done)).toBe("denied");
+
+    // Allowed: read inside session folder
+    done = waitFor(s, (e) => e.type === "turn_end");
+    await s.prompt(`permission-kind read ${p.localPath}`);
+    expect(text(await done)).toBe("allowed");
+
+    // Allowed: search inside session folder
+    done = waitFor(s, (e) => e.type === "turn_end");
+    await s.prompt(`permission-kind search ${p.localPath}`);
+    expect(text(await done)).toBe("allowed");
+
+    // respondPermission refuses with 409
+    expect(() => s.respondPermission("perm-1", "allow")).toThrow(SessionError);
+  });
+
+  it("passes mcpServers to session/new when provided", async () => {
+    const mcp = {
+      name: "daedalus-sectest",
+      command: process.execPath,
+      args: ["/tmp/tools-entry.mjs", "--run", "7"],
+      env: [{ name: "DAE_SECTEST_TOKEN", value: "tok-123" }],
+    };
+    const s = await make().start(project(), "claude", {
+      permissionPolicy: "tools-only",
+      mcpServers: [mcp],
+    });
+    const done = waitFor(s, (e) => e.type === "turn_end");
+    await s.prompt("mcp-servers");
+    const parsed = JSON.parse(text(await done)) as unknown[];
+    expect(parsed).toEqual([mcp]);
+  });
 });
 
 describe.skipIf(process.env.DAE_REAL_AGENTS !== "1")("real Claude (DAE_REAL_AGENTS=1, costs usage)", () => {

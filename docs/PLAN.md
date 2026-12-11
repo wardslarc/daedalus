@@ -254,7 +254,7 @@ Status changes go through the T5.2 state machine; review and gate records are se
     `list_routes`). No agents yet.
     check: unit + integration tests — the proxy refuses every foreign host form and CONNECT; budgets end the run; the
     instance and worktree are gone after stop
-  - [ ] **T6.9b Planner, workers and findings with proof** `[gemini]`
+  - [x] **T6.9b Planner, workers and findings with proof** `[gemini]`
     `tools-only` permission policy, ACP sessions given the Daedalus MCP server, planner checklist, one worker per area,
     budgets shown before start, `record_finding` stored only after Daedalus replays the proof with no model.
     check: unit + e2e tests with the fake agent — a finding without proof (or whose proof doesn't reproduce) is not

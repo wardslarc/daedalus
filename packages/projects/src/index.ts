@@ -38,8 +38,10 @@ export * from "./change-requests.js";
 export * from "./ship.js";
 export * from "./sectest/instance.js";
 export * from "./sectest/proxy.js";
+export * from "./sectest/proof.js";
 export * from "./sectest/tools-server.js";
 export * from "./sectest/runs.js";
+export * from "./sectest/orchestrator.js";
 
 
 

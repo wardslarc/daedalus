@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useParams } from "next/navigation";
 import { ProjectTabs } from "../../../../components/project-tabs";
 import { postJson } from "../../../../csrf-fetch";
-import type { GateCheckStatus, ReleaseGateData, ReleaseShipState } from "@daedalus/projects";
+import type { GateCheckStatus, ReleaseGateData, ReleaseShipState, SecurityTestState } from "@daedalus/projects";
 
 type FindingItem = ReleaseGateData["findings"][number];
 
@@ -93,6 +93,10 @@ export default function ReleaseGatePage() {
   const [retryBusy, setRetryBusy] = useState(false);
   const [localOnlyChecked, setLocalOnlyChecked] = useState(false);
 
+  // Security test by agents state (T6.9b)
+  const [sectestState, setSectestState] = useState<SecurityTestState | null>(null);
+  const [sectestBusy, setSectestBusy] = useState(false);
+
   const pollTimerRef = useRef<NodeJS.Timeout | null>(null);
 
   const loadGate = useCallback(
@@ -101,9 +105,10 @@ export default function ReleaseGatePage() {
       try {
         if (showLoading) setLoading(true);
         setError(null);
-        const [res, shipRes] = await Promise.all([
+        const [res, shipRes, sectestRes] = await Promise.all([
           fetch(`/api/projects/${id}/release`, { cache: "no-store" }),
           fetch(`/api/projects/${id}/release/ship`, { cache: "no-store" }),
+          fetch(`/api/projects/${id}/release/sectest`, { cache: "no-store" }),
         ]);
         if (!res.ok) {
           const body = (await res.json().catch(() => null)) as { error?: string } | null;
@@ -117,6 +122,10 @@ export default function ReleaseGatePage() {
           if (!shipData.plan.canShipLocalOnly || shipData.plan.targetUrl) {
             setLocalOnlyChecked(false);
           }
+        }
+        if (sectestRes.ok) {
+          const stData = (await sectestRes.json()) as SecurityTestState;
+          setSectestState(stData);
         }
       } catch (err) {
         setError(err instanceof Error ? err.message : "Error loading release gate");
@@ -139,7 +148,9 @@ export default function ReleaseGatePage() {
       gate?.uat?.session?.status === "starting" ||
       Boolean(gate?.uat?.recording?.active) ||
       gate?.uat?.replay?.status === "running" ||
-      gate?.visual?.latestRun?.status === "running";
+      gate?.visual?.latestRun?.status === "running" ||
+      sectestState?.latestRun?.status === "starting" ||
+      sectestState?.latestRun?.status === "running";
     if (isRunning) {
       pollTimerRef.current = setTimeout(() => {
         loadGate(false);
@@ -162,9 +173,50 @@ export default function ReleaseGatePage() {
     gate?.uat?.recording?.active,
     gate?.uat?.replay?.status,
     gate?.visual?.latestRun?.status,
+    sectestState?.latestRun?.status,
     runningChecks,
     loadGate,
   ]);
+
+  const handleStartSectest = async () => {
+    if (!id) return;
+    try {
+      setSectestBusy(true);
+      setActionError(null);
+      setActionSuccess(null);
+      const res = await postJson(`/api/projects/${id}/release/sectest/start`, {});
+      const body = (await res.json().catch(() => null)) as { error?: string } | null;
+      if (!res.ok) {
+        throw new Error(body?.error || `Failed to start security test (${res.status})`);
+      }
+      setActionSuccess("Security test started on throwaway localhost instance.");
+      await loadGate(false);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Failed to start security test");
+    } finally {
+      setSectestBusy(false);
+    }
+  };
+
+  const handleStopSectest = async () => {
+    if (!id) return;
+    try {
+      setSectestBusy(true);
+      setActionError(null);
+      setActionSuccess(null);
+      const res = await postJson(`/api/projects/${id}/release/sectest/stop`, {});
+      const body = (await res.json().catch(() => null)) as { error?: string } | null;
+      if (!res.ok) {
+        throw new Error(body?.error || `Failed to stop security test (${res.status})`);
+      }
+      setActionSuccess("Security test stopped.");
+      await loadGate(false);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Failed to stop security test");
+    } finally {
+      setSectestBusy(false);
+    }
+  };
 
   useEffect(() => {
     if (gate?.visual?.screenList && !screenListDirty) {
@@ -1069,6 +1121,78 @@ export default function ReleaseGatePage() {
               />
             </div>
           </section>
+
+          {/* 3b. Optional Security Test by Agents (T6.9b) */}
+          {sectestState && (
+            <section className="release-section" aria-label="Security test by agents">
+              <div className="release-section-header">
+                <h2>Security test (agents)</h2>
+                <div>
+                  {sectestState.latestRun?.status === "starting" ||
+                  sectestState.latestRun?.status === "running" ? (
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      disabled={sectestBusy}
+                      onClick={handleStopSectest}
+                    >
+                      {sectestBusy ? "Stopping..." : "Stop security test"}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      disabled={sectestBusy || !sectestState.preview.canStart}
+                      onClick={handleStartSectest}
+                    >
+                      {sectestBusy ? "Starting..." : "Start security test"}
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="release-checks-list">
+                <div className="release-check-row">
+                  <span>
+                    <strong>Budgets:</strong> {sectestState.preview.defaultBudgets.maxRequests} requests,{" "}
+                    {sectestState.preview.defaultBudgets.maxSeconds}s,{" "}
+                    {Math.round(sectestState.preview.defaultBudgets.maxBytes / (1024 * 1024))} MiB
+                  </span>
+                </div>
+                <div className="release-check-row">
+                  <span>
+                    <strong>Providers:</strong>{" "}
+                    {sectestState.preview.providers
+                      ? `Planner: ${sectestState.preview.providers.planner}; Workers: ${sectestState.preview.providers.workers.join(", ")}`
+                      : "Unavailable"}
+                  </span>
+                </div>
+                {sectestState.preview.blockedReason && (
+                  <div className="release-check-row">
+                    <span>{sectestState.preview.blockedReason}</span>
+                  </div>
+                )}
+                {sectestState.latestRun && (
+                  <div className="release-check-row">
+                    <span>
+                      <strong>Latest run #{sectestState.latestRun.id}:</strong>{" "}
+                      {sectestState.latestRun.status} ({sectestState.exchangeCount} exchanges,{" "}
+                      {sectestState.findings.length} reproduced findings)
+                      {sectestState.latestRun.error ? ` — ${sectestState.latestRun.error}` : ""}
+                    </span>
+                  </div>
+                )}
+                {sectestState.findings.map((f) => (
+                  <div key={f.id} className="release-check-row">
+                    <span>
+                      [{f.severity}] <strong>{f.title}</strong> ({f.area}, {f.status}, by{" "}
+                      {f.foundByProvider})
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
 
           {/* 4. Ship Checklist */}
           <section className="release-section" aria-label="Ship checklist">

@@ -915,6 +915,42 @@ export const releases = sqliteTable(
   ],
 );
 
+export const SECTEST_AREAS = [
+  "auth-sessions",
+  "csrf-origin-ws",
+  "injection-traversal",
+  "secrets-exposure",
+  "dependencies",
+  "profile-bypass",
+] as const;
+
+export type SectestArea = (typeof SECTEST_AREAS)[number];
+
+export type SectestChecklistItem = {
+  area: SectestArea;
+  items: string[];
+};
+
+export type SectestProofMatcher = {
+  status: number;
+  headerName?: string;
+  headerRegex?: string;
+  bodyRegex?: string;
+};
+
+export type SectestProofRequest = {
+  method: string;
+  path: string;
+  headers?: Record<string, string>;
+  body?: string;
+};
+
+export type SectestProof = {
+  exchangeIds: number[];
+  requests: SectestProofRequest[];
+  matcher: SectestProofMatcher;
+};
+
 export type SectestBudgets = {
   maxRequests: number;
   maxSeconds: number;
@@ -936,6 +972,8 @@ export const sectestRuns = sqliteTable(
     instancePort: integer("instance_port"),
     proxyPort: integer("proxy_port"),
     budgets: text("budgets", { mode: "json" }).$type<SectestBudgets>().notNull(),
+    providers: text("providers", { mode: "json" }).$type<string[]>(),
+    plannerChecklist: text("planner_checklist", { mode: "json" }).$type<SectestChecklistItem[]>(),
     requestsCount: integer("requests_count").notNull().default(0),
     bytesCount: integer("bytes_count").notNull().default(0),
     error: text("error"),
@@ -977,6 +1015,54 @@ export const sectestExchanges = sqliteTable(
   },
   (table) => [
     unique("sectest_exchanges_run_id_seq_unique").on(table.runId, table.seq),
+  ],
+);
+
+export const sectestFindings = sqliteTable(
+  "sectest_findings",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    runId: integer("run_id")
+      .notNull()
+      .references(() => sectestRuns.id, { onDelete: "cascade" }),
+    projectId: integer("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "cascade" }),
+    releaseVersion: text("release_version").notNull(),
+    area: text("area", {
+      enum: [
+        "auth-sessions",
+        "csrf-origin-ws",
+        "injection-traversal",
+        "secrets-exposure",
+        "dependencies",
+        "profile-bypass",
+      ],
+    }).notNull(),
+    severity: text("severity", {
+      enum: ["critical", "high", "medium", "low"],
+    }).notNull(),
+    title: text("title").notNull(),
+    detail: text("detail").notNull(),
+    foundByProvider: text("found_by_provider").notNull(),
+    status: text("status", {
+      enum: ["reproduced", "confirmed", "plausible"],
+    }).notNull(),
+    proof: text("proof", { mode: "json" }).$type<SectestProof>().notNull(),
+    replayedAt: text("replayed_at").notNull(),
+    createdAt: text("created_at")
+      .notNull()
+      .default(sql`(CURRENT_TIMESTAMP)`),
+  },
+  (table) => [
+    check(
+      "sectest_findings_severity_check",
+      sql`${table.severity} in ('critical', 'high', 'medium', 'low')`,
+    ),
+    check(
+      "sectest_findings_status_check",
+      sql`${table.status} in ('reproduced', 'confirmed', 'plausible')`,
+    ),
   ],
 );
 

@@ -8,7 +8,12 @@ import { randomBytes } from "node:crypto";
 import { existsSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { and, eq, inArray, sql } from "drizzle-orm";
-import type { DaedalusDb, SectestBudgets } from "@daedalus/db";
+import type {
+  DaedalusDb,
+  SectestBudgets,
+  SectestProofMatcher,
+  SectestProofRequest,
+} from "@daedalus/db";
 import {
   projects,
   sectestExchanges,
@@ -27,6 +32,10 @@ import {
   type InstanceUrlProbe,
   type SectestInstanceHandle,
 } from "./instance.js";
+import {
+  replayProofAgainstFreshInstance,
+  type ReplayProofResult,
+} from "./proof.js";
 import {
   SECTEST_MAX_BUDGET_BYTES,
   SECTEST_MAX_BUDGET_REQUESTS,
@@ -75,6 +84,10 @@ export type SectestDeps = {
   killGraceMs?: number;
   requestTimeoutMs?: number;
   controlServer?: SectestControlServerHandle;
+  replayProof?: (
+    requests: readonly SectestProofRequest[],
+    matcher: SectestProofMatcher,
+  ) => Promise<ReplayProofResult>;
 };
 
 export type ActiveSectestRun = {
@@ -145,6 +158,8 @@ export type StartedSecurityTestRuntime = {
   run: typeof sectestRuns.$inferSelect;
   token: string;
   controlPort: number;
+  controlServer: SectestControlServerHandle;
+  worktreeDir: string;
   toolsEntryPath: string;
 };
 
@@ -408,10 +423,34 @@ export async function startSecurityTestRuntime(
     const token = randomBytes(32).toString("hex");
     controlServer.registerRun({
       runId,
+      projectId,
+      releaseVersion,
       token,
       proxyPort: proxy.port,
       worktreeDir: instance.worktreeDir,
       db: deps.db,
+      currentProvider: "claude",
+      replayProof:
+        deps.replayProof ??
+        ((requests, matcher) =>
+          replayProofAgainstFreshInstance({
+            dataDir: deps.dataDir,
+            projectId,
+            runId,
+            repoPath: project.localPath,
+            headSha,
+            startCommand: appConfig.startCommand,
+            requests,
+            matcher,
+            startupTimeoutMs: deps.startupTimeoutMs,
+            killGraceMs: deps.killGraceMs,
+            requestTimeoutMs: deps.requestTimeoutMs,
+            execGit: gitCmd,
+            portPicker: deps.portPicker,
+            portProbe: deps.portProbe,
+            urlProbe: deps.urlProbe,
+            processRunner: deps.processRunner,
+          })),
     });
 
     const updated = deps.db
@@ -440,6 +479,8 @@ export async function startSecurityTestRuntime(
       run: updated,
       token,
       controlPort: controlServer.port,
+      controlServer,
+      worktreeDir: instance.worktreeDir,
       toolsEntryPath: getToolsEntryScriptPath(),
     };
   } catch (err) {
@@ -477,6 +518,53 @@ export async function startSecurityTestRuntime(
     if (err instanceof SectestError) throw err;
     throw new SectestError(errMsg, (err as { status?: number }).status ?? 400);
   }
+}
+
+export async function completeSecurityTestRun(
+  deps: Pick<SectestDeps, "db" | "dataDir" | "execGit">,
+  projectId: number,
+  runId: number,
+  outcome: { status: "done" | "error"; error?: string } = { status: "done" },
+): Promise<typeof sectestRuns.$inferSelect | undefined> {
+  const now = new Date().toISOString();
+  const active = activeSectestRuns.get(projectId);
+
+  if (active && active.runId === runId) {
+    activeSectestRuns.delete(projectId);
+    if (active.budgetTimer) {
+      clearTimeout(active.budgetTimer);
+      active.budgetTimer = null;
+    }
+    if (active.finishing) {
+      await active.finishing;
+    } else {
+      await teardownActiveRun(active);
+    }
+  }
+
+  const existing = deps.db
+    .select()
+    .from(sectestRuns)
+    .where(eq(sectestRuns.id, runId))
+    .get();
+
+  if (existing && (existing.status === "starting" || existing.status === "running")) {
+    deps.db
+      .update(sectestRuns)
+      .set({
+        status: outcome.status,
+        ...(outcome.error ? { error: redact(outcome.error).slice(0, 2000) } : {}),
+        endedAt: now,
+      })
+      .where(eq(sectestRuns.id, runId))
+      .run();
+  }
+
+  return deps.db
+    .select()
+    .from(sectestRuns)
+    .where(eq(sectestRuns.id, runId))
+    .get();
 }
 
 export async function stopSecurityTestRun(

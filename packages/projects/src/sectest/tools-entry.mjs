@@ -76,6 +76,52 @@ const TOOLS = [
       properties: {},
     },
   },
+  {
+    name: "record_finding",
+    description:
+      "Record a security finding with a deterministic proof (exchangeIds from this run + matcher on the last response). Daedalus replays the proof against a fresh instance with no model and stores it only if it reproduces.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["area", "severity", "title", "detail", "exchangeIds", "matcher"],
+      properties: {
+        area: {
+          type: "string",
+          enum: [
+            "auth-sessions",
+            "csrf-origin-ws",
+            "injection-traversal",
+            "secrets-exposure",
+            "dependencies",
+            "profile-bypass",
+          ],
+        },
+        severity: {
+          type: "string",
+          enum: ["critical", "high", "medium", "low"],
+        },
+        title: { type: "string" },
+        detail: { type: "string" },
+        exchangeIds: {
+          type: "array",
+          items: { type: "integer", minimum: 1 },
+          minItems: 1,
+          maxItems: 10,
+        },
+        matcher: {
+          type: "object",
+          additionalProperties: false,
+          required: ["status"],
+          properties: {
+            status: { type: "integer", minimum: 100, maximum: 599 },
+            headerName: { type: "string" },
+            headerRegex: { type: "string" },
+            bodyRegex: { type: "string" },
+          },
+        },
+      },
+    },
+  },
 ];
 
 function writeJsonRpc(msg) {
@@ -190,7 +236,12 @@ async function handleMessage(line) {
       return;
     }
     const toolName = params.name;
-    if (toolName !== "http_request" && toolName !== "get_exchange" && toolName !== "list_routes") {
+    if (
+      toolName !== "http_request" &&
+      toolName !== "get_exchange" &&
+      toolName !== "list_routes" &&
+      toolName !== "record_finding"
+    ) {
       writeError(id, -32602, `Unknown tool: ${toolName}`);
       return;
     }

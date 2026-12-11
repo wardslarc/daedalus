@@ -46,6 +46,7 @@ describe("@daedalus/db", () => {
       "reviews",
       "runs",
       "sectest_exchanges",
+      "sectest_findings",
       "sectest_runs",
       "security_tests",
       "shaping_state",

@@ -31,7 +31,9 @@ export type SessionProject = { id: number; name: string; localPath: string; prof
 
 export type PermissionOption = { optionId: string; name: string; kind: acp.PermissionOptionKind };
 
-export type PermissionPolicy = "ask-owner" | "read-only";
+export type PermissionPolicy = "ask-owner" | "read-only" | "tools-only";
+
+export type SessionMcpServer = acp.McpServer;
 
 type EventBody =
   | { type: "prompt"; text: string }
@@ -173,7 +175,7 @@ export class AgentSession {
   }
 
   /** Open the ACP connection: initialize, then session/new in the project folder. */
-  async open(folder: string, timeoutMs: number): Promise<void> {
+  async open(folder: string, timeoutMs: number, mcpServers: readonly acp.McpServer[] = []): Promise<void> {
     this.sessionFolder = folder;
     const { stdin, stdout } = this.child;
     if (!stdin || !stdout) throw new SessionError("Agent process has no stdio", 502);
@@ -200,7 +202,7 @@ export class AgentSession {
             // Agents use their own tools (as in M0): no client file system or terminal.
             clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
           });
-          const session = await conn.agent.request(acp.methods.agent.session.new, { cwd: folder, mcpServers: [] });
+          const session = await conn.agent.request(acp.methods.agent.session.new, { cwd: folder, mcpServers: [...mcpServers] });
           this.acpSessionId = session.sessionId;
         })(),
         timeout,
@@ -283,8 +285,8 @@ export class AgentSession {
 
   /** The owner's answer to a permission request: one of its option ids, or "cancel". */
   respondPermission(requestId: string, optionId: string): void {
-    if (this.permissionPolicy === "read-only") {
-      throw new SessionError("Cannot respond to permissions on a read-only session.", 409);
+    if (this.permissionPolicy === "read-only" || this.permissionPolicy === "tools-only") {
+      throw new SessionError(`Cannot respond to permissions on a ${this.permissionPolicy} session.`, 409);
     }
     const p = this.pending.get(requestId);
     if (!p) throw new SessionError("That permission request is no longer open.", 404);
@@ -383,7 +385,7 @@ export class AgentSession {
     const requestId = `perm-${++this.permissionSeq}`;
     const options = params.options.map((o) => ({ optionId: o.optionId, name: o.name, kind: o.kind }));
 
-    if (this.permissionPolicy === "read-only") {
+    if (this.permissionPolicy === "read-only" || this.permissionPolicy === "tools-only") {
       this.emit({
         type: "permission",
         requestId,
@@ -513,7 +515,7 @@ export class SessionManager {
   async start(
     project: SessionProject,
     providerId: string,
-    opts?: { permissionPolicy?: PermissionPolicy },
+    opts?: { permissionPolicy?: PermissionPolicy; mcpServers?: readonly acp.McpServer[] },
   ): Promise<AgentSession> {
     const provider = this.opts.providers.find((p) => p.id === providerId);
     if (!provider) throw new SessionError(`No provider "${providerId}" in providers.json.`, 404);
@@ -537,7 +539,13 @@ export class SessionManager {
     this.starting++;
     try {
       await this.assertPinnedVersion(provider);
-      return await this.launch(project, provider, folder, opts?.permissionPolicy ?? "ask-owner");
+      return await this.launch(
+        project,
+        provider,
+        folder,
+        opts?.permissionPolicy ?? "ask-owner",
+        opts?.mcpServers ?? [],
+      );
     } finally {
       this.starting--;
     }
@@ -595,6 +603,7 @@ export class SessionManager {
     provider: ProviderEntry,
     folder: string,
     permissionPolicy: PermissionPolicy = "ask-owner",
+    mcpServers: readonly acp.McpServer[] = [],
   ): Promise<AgentSession> {
     const child = spawn(provider.command, provider.args, {
       cwd: folder,
@@ -611,7 +620,7 @@ export class SessionManager {
     // Before the session does any I/O, so start-up output and failures are logged too.
     if (this.opts.runLogDir) attachRunLog(session, this.opts.runLogDir);
     try {
-      await session.open(folder, this.opts.startTimeoutMs);
+      await session.open(folder, this.opts.startTimeoutMs, mcpServers);
     } catch (err) {
       await session.stop();
       if (err instanceof SessionError) throw err;

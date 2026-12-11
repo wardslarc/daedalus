@@ -36,6 +36,83 @@ if (startupNoise) {
 }
 
 let cancel: (() => void) | null = null;
+let sessionMcpServers: acp.McpServer[] = [];
+
+async function callStdioMcpServer(
+  srv: Extract<acp.McpServer, { command: string }>,
+  calls: Array<{ name: string; arguments: Record<string, unknown> }>,
+): Promise<Array<{ id: number; result?: unknown; error?: unknown }>> {
+  const envObj: NodeJS.ProcessEnv = { ...process.env };
+  for (const entry of srv.env ?? []) {
+    envObj[entry.name] = entry.value;
+  }
+  const child = spawn(srv.command, srv.args ?? [], {
+    env: envObj,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+
+  const responses = new Map<number, { id: number; result?: unknown; error?: unknown }>();
+  const waiters = new Map<number, (val: { id: number; result?: unknown; error?: unknown }) => void>();
+  let buf = "";
+
+  child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+    buf += chunk;
+    let idx = buf.indexOf("\n");
+    while (idx !== -1) {
+      const line = buf.slice(0, idx).trim();
+      buf = buf.slice(idx + 1);
+      if (line) {
+        try {
+          const msg = JSON.parse(line) as { id?: number; result?: unknown; error?: unknown };
+          if (typeof msg.id === "number") {
+            const entry = { id: msg.id, result: msg.result, error: msg.error };
+            const waiter = waiters.get(msg.id);
+            if (waiter) {
+              waiters.delete(msg.id);
+              waiter(entry);
+            } else {
+              responses.set(msg.id, entry);
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+      idx = buf.indexOf("\n");
+    }
+  });
+
+  const rpc = (id: number, method: string, params?: Record<string, unknown>) =>
+    new Promise<{ id: number; result?: unknown; error?: unknown }>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        waiters.delete(id);
+        reject(new Error(`MCP RPC ${method} timed out`));
+      }, 15_000);
+      waiters.set(id, (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      });
+      child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, ...(params ? { params } : {}) })}\n`);
+    });
+
+  const out: Array<{ id: number; result?: unknown; error?: unknown }> = [];
+  try {
+    await rpc(1, "initialize", {
+      protocolVersion: "2024-11-05",
+      capabilities: {},
+      clientInfo: { name: "fake-agent", version: "1.0.0" },
+    });
+    let nextId = 2;
+    for (const c of calls) {
+      const res = await rpc(nextId++, "tools/call", { name: c.name, arguments: c.arguments });
+      out.push(res);
+    }
+    return out;
+  } finally {
+    child.stdin.end();
+    child.kill("SIGTERM");
+  }
+}
 
 const say = (client: acp.AgentContext, sessionId: string, text: string) =>
   client.notify(acp.methods.client.session.update, {
@@ -50,7 +127,8 @@ const app = acp
     agentCapabilities: {},
     agentInfo: { name: "fake-agent", version: "1.0.0" },
   }))
-  .onRequest(acp.methods.agent.session.new, async ({ client }) => {
+  .onRequest(acp.methods.agent.session.new, async ({ params, client }) => {
+    sessionMcpServers = Array.isArray(params.mcpServers) ? params.mcpServers : [];
     const sessionId = "fake-session";
     if (startupNoise) {
       await client.notify(acp.methods.client.session.update, {
@@ -77,6 +155,9 @@ const app = acp
         break;
       case "cwd":
         await say(client, sid, process.cwd());
+        break;
+      case "mcp-servers":
+        await say(client, sid, JSON.stringify(sessionMcpServers));
         break;
       case "env":
         await say(client, sid, process.env[arg] ?? "(unset)");
@@ -188,6 +269,104 @@ const app = acp
         break;
       }
       default: {
+        if (input.startsWith("[Sectest planner]")) {
+          const areasMatch = /Target areas:\s*([^\n]+)/.exec(input);
+          const areas = areasMatch
+            ? areasMatch[1]!.split(",").map((s) => s.trim()).filter(Boolean)
+            : ["auth-sessions", "secrets-exposure"];
+          const checklist = areas.map((area) => ({
+            area,
+            items: [`Probe ${area} endpoints on the throwaway instance`],
+          }));
+          await say(client, sid, `\`\`\`json\n${JSON.stringify({ checklist }, null, 2)}\n\`\`\``);
+          break;
+        }
+        if (input.startsWith("[Sectest worker:")) {
+          const areaMatch = /^\[Sectest worker:([^\]]+)\]/.exec(input);
+          const area = areaMatch ? areaMatch[1]! : "auth-sessions";
+          const summaryParts: string[] = [`worker=${area}`];
+
+          if (process.env.FAKE_SECTEST_ASK_PERMS === "1" || input.includes("FAKE:ask-fetch-exec")) {
+            const fetchRes = (await client.request(acp.methods.client.session.requestPermission, {
+              sessionId: sid,
+              toolCall: { toolCallId: "sec-fetch", title: "Fetch external URL", kind: "fetch", status: "pending" },
+              options: [
+                { optionId: "allow", name: "Allow once", kind: "allow_once" },
+                { optionId: "deny", name: "Deny", kind: "reject_once" },
+              ],
+            })) as acp.RequestPermissionResponse;
+            const execRes = (await client.request(acp.methods.client.session.requestPermission, {
+              sessionId: sid,
+              toolCall: { toolCallId: "sec-exec", title: "Run shell command", kind: "execute", status: "pending" },
+              options: [
+                { optionId: "allow", name: "Allow once", kind: "allow_once" },
+                { optionId: "deny", name: "Deny", kind: "reject_once" },
+              ],
+            })) as acp.RequestPermissionResponse;
+            const fOut = fetchRes.outcome.outcome === "selected" && fetchRes.outcome.optionId === "allow" ? "allowed" : "denied";
+            const eOut = execRes.outcome.outcome === "selected" && execRes.outcome.optionId === "allow" ? "allowed" : "denied";
+            summaryParts.push(`fetch=${fOut}`, `execute=${eOut}`);
+          }
+
+          const stdioMcp = sessionMcpServers.find(
+            (s): s is Extract<acp.McpServer, { command: string }> =>
+              Boolean(s && typeof s === "object" && "command" in s && typeof s.command === "string"),
+          );
+
+          if (stdioMcp && area === "auth-sessions") {
+            const reqCalls = await callStdioMcpServer(stdioMcp, [
+              { name: "http_request", arguments: { method: "GET", path: "/vuln" } },
+            ]);
+            const firstText =
+              (reqCalls[0]?.result as { content?: Array<{ text?: string }> } | undefined)?.content?.[0]?.text ?? "{}";
+            const firstParsed = JSON.parse(firstText) as { exchangeId?: number };
+            const exId = firstParsed.exchangeId;
+            if (typeof exId === "number") {
+              const recordCalls = await callStdioMcpServer(stdioMcp, [
+                // 1. Valid reproducing proof -> stored as reproduced
+                {
+                  name: "record_finding",
+                  arguments: {
+                    area: "auth-sessions",
+                    severity: "high",
+                    title: "Unauthenticated admin leak on /vuln",
+                    detail: "GET /vuln returns admin secret without session cookie.",
+                    exchangeIds: [exId],
+                    matcher: { status: 200, bodyRegex: "ADMIN_SECRET_LEAK" },
+                  },
+                },
+                // 2. Non-reproducing proof -> refused (not stored)
+                {
+                  name: "record_finding",
+                  arguments: {
+                    area: "auth-sessions",
+                    severity: "medium",
+                    title: "Bogus non-reproducing claim",
+                    detail: "Claimed leak that does not match fresh replay.",
+                    exchangeIds: [exId],
+                    matcher: { status: 200, bodyRegex: "DOES_NOT_EXIST_999" },
+                  },
+                },
+                // 3. No proof (empty exchangeIds) -> refused (not stored)
+                {
+                  name: "record_finding",
+                  arguments: {
+                    area: "auth-sessions",
+                    severity: "low",
+                    title: "Claim without proof",
+                    detail: "No exchange IDs provided.",
+                    exchangeIds: [],
+                    matcher: { status: 200, bodyRegex: "ADMIN_SECRET_LEAK" },
+                  },
+                },
+              ]);
+              summaryParts.push(`recorded=${recordCalls.length}`);
+            }
+          }
+
+          await say(client, sid, summaryParts.join(" "));
+          break;
+        }
         if (input.startsWith("[CR impact]")) {
           if (input.includes("FAKE:bad-json")) {
             await say(client, sid, "No json block here.");
