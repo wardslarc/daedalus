@@ -146,6 +146,16 @@ export default function ProjectChatPage() {
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
 
+  // T6.7 New change request dialog state
+  const [crOpen, setCrOpen] = useState(false);
+  const [crTitle, setCrTitle] = useState("");
+  const [crWhat, setCrWhat] = useState("");
+  const [crWhy, setCrWhy] = useState("");
+  const [crAskedBy, setCrAskedBy] = useState("");
+  const [crBusy, setCrBusy] = useState(false);
+  const [crError, setCrError] = useState<string | null>(null);
+  const [crSuccess, setCrSuccess] = useState<string | null>(null);
+
   // T4.2 Spec interview state
   const [specSession, setSpecSession] = useState<SessionInfo | null>(null);
   const [specEvents, setSpecEvents] = useState<AgentEvent[]>([]);
@@ -671,6 +681,45 @@ export default function ProjectChatPage() {
   const planChatTurns = useMemo(() => buildTurnsFromEvents(planEvents), [planEvents]);
   const pendingPlanPermissions = useMemo(() => openPermissions(planEvents), [planEvents]);
 
+  const handleCreateCr = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!id || crBusy) return;
+    try {
+      setCrBusy(true);
+      setCrError(null);
+      setCrSuccess(null);
+      const res = await postJson(`/api/projects/${id}/changes`, {
+        title: crTitle,
+        what: crWhat,
+        why: crWhy,
+        askedBy: crAskedBy,
+        source: "chat",
+      });
+      const body = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        changeRequest?: { number: number };
+      };
+      if (!res.ok) {
+        setCrError(body.error || "Failed to create change request.");
+        return;
+      }
+      setCrOpen(false);
+      setCrTitle("");
+      setCrWhat("");
+      setCrWhy("");
+      setCrAskedBy("");
+      setCrSuccess(
+        body.changeRequest
+          ? `Change request CR-${body.changeRequest.number} created.`
+          : "Change request created.",
+      );
+    } catch (err) {
+      setCrError(err instanceof Error ? err.message : "Failed to create change request.");
+    } finally {
+      setCrBusy(false);
+    }
+  };
+
   return (
     <>
       <header className="main-header">
@@ -682,9 +731,118 @@ export default function ProjectChatPage() {
               : "Start a project by talking it through: intake, spec, mock and plan."}
           </p>
         </div>
+        <button
+          type="button"
+          className="btn-secondary"
+          onClick={() => {
+            setCrError(null);
+            setCrOpen((v) => !v);
+          }}
+        >
+          New change request
+        </button>
       </header>
 
       <ProjectTabs projectId={id} />
+
+      {crSuccess && (
+        <div className="review-alert review-alert-success" role="status" style={{ marginBottom: "14px" }}>
+          {crSuccess}
+        </div>
+      )}
+
+      {crOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="New change request"
+          className="release-section"
+          style={{ marginBottom: "18px" }}
+        >
+          <div className="release-section-header">
+            <h2>New change request</h2>
+          </div>
+          {crError && (
+            <div className="review-alert review-alert-error" role="alert" style={{ marginBottom: "10px" }}>
+              {crError}
+            </div>
+          )}
+          <form onSubmit={handleCreateCr} style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
+            <div>
+              <label className="release-dialog-label" htmlFor="chat-cr-title">
+                Title
+              </label>
+              <input
+                id="chat-cr-title"
+                type="text"
+                className="release-dialog-input"
+                value={crTitle}
+                onChange={(e) => setCrTitle(e.target.value)}
+                required
+                maxLength={200}
+                disabled={crBusy}
+              />
+            </div>
+            <div>
+              <label className="release-dialog-label" htmlFor="chat-cr-asked-by">
+                Asked by
+              </label>
+              <input
+                id="chat-cr-asked-by"
+                type="text"
+                className="release-dialog-input"
+                value={crAskedBy}
+                onChange={(e) => setCrAskedBy(e.target.value)}
+                required
+                maxLength={200}
+                disabled={crBusy}
+              />
+            </div>
+            <div>
+              <label className="release-dialog-label" htmlFor="chat-cr-what">
+                What changed
+              </label>
+              <textarea
+                id="chat-cr-what"
+                className="release-dialog-input"
+                rows={3}
+                value={crWhat}
+                onChange={(e) => setCrWhat(e.target.value)}
+                required
+                maxLength={5000}
+                disabled={crBusy}
+              />
+            </div>
+            <div>
+              <label className="release-dialog-label" htmlFor="chat-cr-why">
+                Why (optional)
+              </label>
+              <textarea
+                id="chat-cr-why"
+                className="release-dialog-input"
+                rows={2}
+                value={crWhy}
+                onChange={(e) => setCrWhy(e.target.value)}
+                maxLength={5000}
+                disabled={crBusy}
+              />
+            </div>
+            <div style={{ display: "flex", gap: "8px", justifyContent: "flex-end" }}>
+              <button
+                type="button"
+                className="btn-secondary-sm"
+                onClick={() => setCrOpen(false)}
+                disabled={crBusy}
+              >
+                Cancel
+              </button>
+              <button type="submit" className="btn-primary-sm" disabled={crBusy}>
+                {crBusy ? "Creating…" : "Create change request"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
 
       {loading && (
         <div className="empty-state-panel">

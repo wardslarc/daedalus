@@ -33,6 +33,7 @@ describe("@daedalus/db", () => {
     const tableNames = tables.map((t) => t.name);
     expect(tableNames).toEqual([
       "approved_mocks",
+      "change_requests",
       "doc_links",
       "doc_nodes",
       "gate_findings",

@@ -28,6 +28,7 @@ export default function ReleaseGatePage() {
     input: string;
     busy: boolean;
   } | null>(null);
+  const [makingCrId, setMakingCrId] = useState<number | null>(null);
 
   // Checklist item toggle state
   const [togglingItems, setTogglingItems] = useState<Record<string, boolean>>({});
@@ -644,6 +645,39 @@ export default function ReleaseGatePage() {
     }
   };
 
+  const handleMakeChangeRequest = async (findingId: number) => {
+    if (!id || makingCrId !== null) return;
+    try {
+      setMakingCrId(findingId);
+      setActionError(null);
+      setActionSuccess(null);
+      const res = await postJson(
+        `/api/projects/${id}/release/findings/${findingId}/change-request`,
+        {},
+      );
+      const body = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        changeRequest?: { number: number };
+      };
+      if (!res.ok) {
+        setActionError(body.error || "Failed to create change request from finding.");
+      } else {
+        setActionSuccess(
+          body.changeRequest
+            ? `Created change request CR-${body.changeRequest.number}.`
+            : "Created change request.",
+        );
+        await loadGate(false);
+      }
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : "Failed to create change request from finding.",
+      );
+    } finally {
+      setMakingCrId(null);
+    }
+  };
+
   const isVerifyStage = gate?.stage === "verify";
 
   return (
@@ -766,6 +800,11 @@ export default function ReleaseGatePage() {
                 name="Visual diff"
                 status={gate.checks?.visual?.status ?? gate.visual?.gateLine?.status}
                 detail={gate.checks?.visual?.detail ?? gate.visual?.gateLine?.detail}
+              />
+              <CheckRow
+                name="Change requests"
+                status={gate.checks?.changeRequests?.status ?? gate.changeRequests?.status}
+                detail={gate.checks?.changeRequests?.detail ?? gate.changeRequests?.detail}
               />
             </div>
           </section>
@@ -1969,6 +2008,8 @@ export default function ReleaseGatePage() {
                       setActiveDialog((prev) => (prev ? { ...prev, input: val } : null))
                     }
                     onSubmitDialog={handleDialogSubmit}
+                    makingCr={makingCrId === f.id}
+                    onMakeChangeRequest={() => handleMakeChangeRequest(f.id)}
                   />
                 ))}
               </div>
@@ -2029,6 +2070,8 @@ function FindingCard({
   onCloseDialog,
   onInputChange,
   onSubmitDialog,
+  makingCr,
+  onMakeChangeRequest,
 }: {
   finding: FindingItem;
   activeDialog: {
@@ -2041,10 +2084,14 @@ function FindingCard({
   onCloseDialog: () => void;
   onInputChange: (val: string) => void;
   onSubmitDialog: () => void;
+  makingCr: boolean;
+  onMakeChangeRequest: () => void;
 }) {
   const isDialogOpen = activeDialog?.findingId === finding.id;
   const isBlocking = finding.blocking;
   const isOpen = finding.state === "open";
+  const isCrEligible =
+    isOpen && ((finding.check === "uat" && finding.outcome === "change-request") || !isBlocking);
 
   return (
     <div
@@ -2116,6 +2163,16 @@ function FindingCard({
                 Defer
               </button>
             </>
+          )}
+          {isCrEligible && (
+            <button
+              type="button"
+              className="btn-secondary-sm"
+              disabled={makingCr}
+              onClick={onMakeChangeRequest}
+            >
+              {makingCr ? "Creating CR…" : "Make change request"}
+            </button>
           )}
         </div>
       )}

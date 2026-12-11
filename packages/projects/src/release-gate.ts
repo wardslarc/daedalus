@@ -19,6 +19,7 @@ import { dirname, isAbsolute, join, relative } from "node:path";
 import { and, desc, eq } from "drizzle-orm";
 import type { DaedalusDb } from "@daedalus/db";
 import {
+  changeRequests,
   gateFindings,
   gateRuns,
   projects,
@@ -26,10 +27,11 @@ import {
   shapingState,
   shipChecklistTicks,
   tasks,
+  type GateCheckResult,
   type GateCheckStatus,
   type GateRunChecks,
 } from "@daedalus/db";
-export type { GateCheckStatus, GateRunChecks };
+export type { GateCheckResult, GateCheckStatus, GateRunChecks };
 import { execGit } from "@daedalus/git";
 import { shipChecklist, type ProjectLike } from "@daedalus/core/profiles";
 import { redact, scrubEnv } from "@daedalus/providers";
@@ -42,6 +44,7 @@ import {
 } from "./review.js";
 import { getUatState, type UatGateData } from "./uat.js";
 import { getVisualState, type VisualGateData } from "./visual.js";
+import { getChangeRequestGateLine } from "./change-requests.js";
 
 export class ReleaseGateError extends Error {
   override name = "ReleaseGateError";
@@ -77,6 +80,7 @@ export type ReleaseGateData = {
   milestoneTasksSummary?: { done: number; total: number; milestoneCode: string | null };
   uat: UatGateData;
   visual: VisualGateData;
+  changeRequests: GateCheckResult;
 };
 
 export type AuditRunner = (
@@ -345,16 +349,43 @@ export function refreshVerifyStage(db: DaedalusDb, projectId: number): string | 
   }
 
   const allDone = frozenMilestoneTasks.every((t) => t.status === "done");
-  if (allDone) {
-    const now = new Date().toISOString();
-    db.update(shapingState)
-      .set({ activeMilestoneVerifyStartedAt: now })
-      .where(eq(shapingState.projectId, projectId))
-      .run();
-    return now;
+  if (!allDone) {
+    return null;
   }
 
-  return null;
+  // Do not start Verify while the active release has an accepted-current CR with no tasks yet;
+  // otherwise addChangeRequestTask would refuse and the CR could never reach 'applied'.
+  if (shaping.activeMilestoneVersion) {
+    const acceptedCurrentCrs = db
+      .select({ id: changeRequests.id })
+      .from(changeRequests)
+      .where(
+        and(
+          eq(changeRequests.projectId, projectId),
+          eq(changeRequests.releaseVersion, shaping.activeMilestoneVersion),
+          eq(changeRequests.status, "accepted-current"),
+        ),
+      )
+      .all();
+
+    if (acceptedCurrentCrs.length > 0) {
+      const taskCrIds = new Set(
+        frozenMilestoneTasks
+          .map((t) => t.changeRequestId)
+          .filter((id): id is number => id !== null),
+      );
+      if (acceptedCurrentCrs.some((cr) => !taskCrIds.has(cr.id))) {
+        return null;
+      }
+    }
+  }
+
+  const now = new Date().toISOString();
+  db.update(shapingState)
+    .set({ activeMilestoneVerifyStartedAt: now })
+    .where(eq(shapingState.projectId, projectId))
+    .run();
+  return now;
 }
 
 /**
@@ -675,6 +706,7 @@ export async function getReleaseGate(
     { db, dataDir, execGit: options?.execGit },
     project.id,
   );
+  const changeRequestsLine = getChangeRequestGateLine(db, project.id);
 
   // Determine gate status
   let status: ReleaseGateStatus;
@@ -722,6 +754,7 @@ export async function getReleaseGate(
     const anyUnticked = checklist.some((item) => !item.ticked);
     const uatPass = uat.gateLine.status === "pass";
     const visualPass = visual.gateLine.status === "pass";
+    const changeRequestsPass = changeRequestsLine.status === "pass";
 
     if (anyCheckError || anyUndecidedBlocking) {
       status = "blocked";
@@ -729,7 +762,7 @@ export async function getReleaseGate(
       status = "needs-decision";
     } else if (anyOpenBlocking) {
       status = "blocked";
-    } else if (!uatPass || !visualPass) {
+    } else if (!uatPass || !visualPass || !changeRequestsPass) {
       status = "blocked";
       if (!visualPass && uatPass && visual.gateLine.detail) {
         blockedReason = visual.gateLine.detail;
@@ -741,8 +774,19 @@ export async function getReleaseGate(
     }
   }
 
+  if (status === "blocked" && changeRequestsLine.status !== "pass" && changeRequestsLine.detail) {
+    blockedReason = blockedReason
+      ? `${blockedReason}; ${changeRequestsLine.detail}`
+      : changeRequestsLine.detail;
+  }
+
   const combinedChecks: GateRunChecks | null = latestRun?.checks
-    ? { ...(latestRun.checks as GateRunChecks), uat: uat.gateLine, visual: visual.gateLine }
+    ? {
+        ...(latestRun.checks as GateRunChecks),
+        uat: uat.gateLine,
+        visual: visual.gateLine,
+        changeRequests: changeRequestsLine,
+      }
     : null;
 
   return {
@@ -760,6 +804,7 @@ export async function getReleaseGate(
     milestoneTasksSummary,
     uat,
     visual,
+    changeRequests: changeRequestsLine,
   };
 }
 

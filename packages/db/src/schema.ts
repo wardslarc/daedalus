@@ -1,5 +1,6 @@
 import { sql } from "drizzle-orm";
 import {
+  type AnySQLiteColumn,
   check,
   foreignKey,
   integer,
@@ -75,12 +76,18 @@ export const tasks = sqliteTable(
     milestoneCode: text("milestone_code"),
     reviewNotes: text("review_notes"),
     description: text("description"),
+    changeRequestId: integer("change_request_id"),
     createdAt: text("created_at")
       .notNull()
       .default(sql`(CURRENT_TIMESTAMP)`),
   },
   (table) => [
     unique("tasks_project_id_code_unique").on(table.projectId, table.code),
+    foreignKey({
+      name: "tasks_change_request_id_fk",
+      columns: [table.changeRequestId],
+      foreignColumns: [changeRequests.id],
+    }).onDelete("set null"),
   ],
 );
 
@@ -268,6 +275,7 @@ export type GateRunChecks = {
   checklist?: GateCheckResult;
   uat?: GateCheckResult;
   visual?: GateCheckResult;
+  changeRequests?: GateCheckResult;
 };
 
 export const gateRuns = sqliteTable(
@@ -320,7 +328,7 @@ export const gateFindings = sqliteTable(
       .default("open"),
     outcome: text("outcome", { enum: ["fix-task", "accept", "defer", "change-request"] }),
     reason: text("reason"),
-    fixTaskId: integer("fix_task_id").references(() => tasks.id, {
+    fixTaskId: integer("fix_task_id").references((): AnySQLiteColumn => tasks.id, {
       onDelete: "set null",
     }),
     decidedAt: text("decided_at"),
@@ -728,6 +736,86 @@ export const visualRuns = sqliteTable(
     uniqueIndex("visual_runs_running_project_unique")
       .on(table.projectId)
       .where(sql`${table.status} = 'running'`),
+  ],
+);
+
+export type ChangeRequestImpactTask = {
+  code: string;
+  status: string;
+};
+
+export type ChangeRequestImpact = {
+  specSections: string[];
+  tasks: ChangeRequestImpactTask[];
+  mockScreens: string[];
+  shippedVersions: string[];
+  estimatedNewTasks: number;
+  summary: string;
+};
+
+export const changeRequests = sqliteTable(
+  "change_requests",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    projectId: integer("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "cascade" }),
+    number: integer("number").notNull(),
+    title: text("title").notNull(),
+    what: text("what").notNull(),
+    why: text("why").notNull().default(""),
+    askedBy: text("asked_by").notNull(),
+    source: text("source", {
+      enum: ["chat", "changes", "uat", "gate-finding"],
+    }).notNull(),
+    releaseVersion: text("release_version"),
+    gateFindingId: integer("gate_finding_id").references((): AnySQLiteColumn => gateFindings.id, {
+      onDelete: "set null",
+    }),
+    status: text("status", {
+      enum: ["new", "next", "rejected", "accepted-current", "applied"],
+    })
+      .notNull()
+      .default("new"),
+    decision: text("decision", {
+      enum: ["next", "reject", "into-current"],
+    }),
+    reason: text("reason"),
+    decidedAt: text("decided_at"),
+    clientApprovedBy: text("client_approved_by"),
+    clientApprovedAt: text("client_approved_at"),
+    impact: text("impact", { mode: "json" }).$type<ChangeRequestImpact | null>(),
+    impactStatus: text("impact_status", {
+      enum: ["none", "running", "done", "error"],
+    })
+      .notNull()
+      .default("none"),
+    impactError: text("impact_error"),
+    createdAt: text("created_at")
+      .notNull()
+      .default(sql`(CURRENT_TIMESTAMP)`),
+  },
+  (table) => [
+    check(
+      "change_requests_source_check",
+      sql`${table.source} in ('chat', 'changes', 'uat', 'gate-finding')`,
+    ),
+    check(
+      "change_requests_status_check",
+      sql`${table.status} in ('new', 'next', 'rejected', 'accepted-current', 'applied')`,
+    ),
+    check(
+      "change_requests_decision_check",
+      sql`${table.decision} is null or ${table.decision} in ('next', 'reject', 'into-current')`,
+    ),
+    check(
+      "change_requests_impact_status_check",
+      sql`${table.impactStatus} in ('none', 'running', 'done', 'error')`,
+    ),
+    unique("change_requests_project_id_number_unique").on(table.projectId, table.number),
+    uniqueIndex("change_requests_running_impact_project_unique")
+      .on(table.projectId)
+      .where(sql`${table.impactStatus} = 'running'`),
   ],
 );
 

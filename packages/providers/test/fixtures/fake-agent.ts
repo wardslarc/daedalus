@@ -188,6 +188,26 @@ const app = acp
         break;
       }
       default: {
+        if (input.startsWith("[CR impact]")) {
+          if (input.includes("FAKE:bad-json")) {
+            await say(client, sid, "No json block here.");
+            break;
+          }
+          const impactJson = JSON.stringify(
+            {
+              specSections: ["SPEC#Overview"],
+              tasks: [{ code: "T1.1", status: "queued" }],
+              mockScreens: ["home"],
+              shippedVersions: [],
+              estimatedNewTasks: 1,
+              summary: "Fake impact summary for change request.",
+            },
+            null,
+            2,
+          );
+          await say(client, sid, `\`\`\`json\n${impactJson}\n\`\`\``);
+          break;
+        }
         if (input.startsWith("[Cross-review]")) {
           if (input.includes("FAKE:write-and-stall")) {
             writeFileSync(join(process.cwd(), "tampered.txt"), "tampered and stalled\n", "utf8");

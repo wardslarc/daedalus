@@ -6,7 +6,7 @@
  * survives Next's dev reloads).
  */
 import type { DaedalusDb, gateFindings, projects, tasks, uatAppConfig, uatItems, uatMarks, uatReplayRuns, uatScripts, uatSessions, visualReferences } from "@daedalus/db";
-import type { AcceptVisualResultInput, ApprovedMockInfo, ApproveMockInput, ApprovePlanInput, ApproveSpecInput, BrowseResult, ConfirmApprovedMockInput, CreateInput, createProject, ImportInput, importProject, MarkUatItemInput, mergeKit, MilestoneState, MockApproval, ParsedMilestone, PipelineTask, RejectVisualResultInput, ReleaseGateData, ReviewData, RunTaskResult, SaveIntakeInput, ShapingState, StartMilestoneInput, StartRecordingTarget, TaskRunner, UatDeps, UatRecordingState, UatReplayResultItem, UatScriptInfo, VisualGateData, VisualResultItem, VisualScreen, VisualScreenInput } from "@daedalus/projects";
+import type { AcceptVisualResultInput, AddChangeRequestTaskInput, ApprovedMockInfo, ApproveMockInput, ApprovePlanInput, ApproveSpecInput, BrowseResult, ChangeRequestWithTasks, ConfirmApprovedMockInput, CreateChangeRequestInput, CreateInput, createProject, DecideChangeRequestInput, ImportInput, importProject, MarkUatItemInput, mergeKit, MilestoneState, MockApproval, ParsedMilestone, PipelineTask, RejectVisualResultInput, ReleaseGateData, ReviewData, RunTaskResult, SaveIntakeInput, ShapingState, StartMilestoneInput, StartRecordingTarget, TaskRunner, UatDeps, UatRecordingState, UatReplayResultItem, UatScriptInfo, VisualGateData, VisualResultItem, VisualScreen, VisualScreenInput } from "@daedalus/projects";
 import type { ProfileRules } from "@daedalus/core/profiles";
 import type { TaskStatus } from "@daedalus/core/task-state";
 import type { ProviderEntry, SessionManager } from "@daedalus/providers";
@@ -222,6 +222,38 @@ export type Services = SessionServices & {
     projectId: number,
     nameParts: string[],
   ): { path: string; contentType: string };
+  /** List change requests for a project, newest first (T6.7). */
+  listChangeRequests(projectId: number): Promise<ChangeRequestWithTasks[]>;
+  /** Get a single change request CR-<n> (T6.7). */
+  getChangeRequest(projectId: number, number: number): Promise<ChangeRequestWithTasks>;
+  /** Create a change request (T6.7). */
+  createChangeRequest(
+    projectId: number,
+    input: CreateChangeRequestInput,
+  ): Promise<ChangeRequestWithTasks>;
+  /** Create a change request from an eligible open gate finding (T6.7). */
+  createChangeRequestFromFinding(
+    projectId: number,
+    findingId: number,
+    input?: { askedBy?: string },
+  ): Promise<{ changeRequest: ChangeRequestWithTasks; finding: typeof gateFindings.$inferSelect }>;
+  /** Start a read-only Claude impact analysis for CR-<n> (T6.7). */
+  startImpactRun(
+    projectId: number,
+    number: number,
+  ): Promise<{ changeRequestId: number; number: number }>;
+  /** Decide a change request once (next, reject, into-current) (T6.7). */
+  decideChangeRequest(
+    projectId: number,
+    number: number,
+    input: DecideChangeRequestInput,
+  ): Promise<ChangeRequestWithTasks>;
+  /** Add a frozen queued CR task CR<n>-<k> to an accepted-current CR (T6.7). */
+  addChangeRequestTask(
+    projectId: number,
+    number: number,
+    input: AddChangeRequestTaskInput,
+  ): Promise<{ task: typeof tasks.$inferSelect; changeRequest: ChangeRequestWithTasks }>;
 };
 
 export type SessionServices = {

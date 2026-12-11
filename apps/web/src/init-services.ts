@@ -6,7 +6,7 @@ import { eq } from "drizzle-orm";
 import { openDb, projects, tasks as tasksTable, shapingState } from "@daedalus/db";
 import { branchExists } from "@daedalus/git";
 import { assertProviderAllowed, effectiveGeminiAllowed, ProfileRuleError, rulesFor, validateProjectSettings } from "@daedalus/core/profiles";
-import { acceptVisualResult, ackGate, addUatItemFromSpec, approveMockDoc, approvePlanDoc, approveSpecDoc, approveTask, beginMockSession, beginPlanSession, beginSpecInterview, closeAllReviews, confirmApprovedMock, createProject, decideFinding, discardTask, getReleaseGate, getReview, getShapingState, getUatAppConfig, getUatReplayResults, getVisualState, ImportError, importProject, listFolders, listInReviewTasks, listUatScripts, markUatItem, mergeKit, realGitOps, recoverGateRunsOnStartup, recoverReviewsOnStartup, recoverUatSessionsOnStartup, refreshVerifyStage, rejectVisualResult, resolveUatRecordingPath, resolveVisualFilePath, retireUatScript, saveIntakeDoc, sendBack, setChecklistItem, setUatAppConfig, setVisualScreenList, startCrossReview, startGateRun, startMilestoneRelease, startScriptRecording, startUatSession, startVisualRun, stopAllGateRuns, stopAllUatSessions, stopUatSession, syncPlanTasksToDb, TaskRunner, uatScreenshot, type UatDeps } from "@daedalus/projects";
+import { acceptVisualResult, ackGate, addChangeRequestTask, addUatItemFromSpec, approveMockDoc, approvePlanDoc, approveSpecDoc, approveTask, beginMockSession, beginPlanSession, beginSpecInterview, closeAllReviews, confirmApprovedMock, createChangeRequest, createChangeRequestFromFinding, createProject, decideChangeRequest, decideFinding, discardTask, getChangeRequest, getReleaseGate, getReview, getShapingState, getUatAppConfig, getUatReplayResults, getVisualState, ImportError, importProject, listChangeRequests, listFolders, listInReviewTasks, listUatScripts, markUatItem, mergeKit, realGitOps, recoverGateRunsOnStartup, recoverImpactRunsOnStartup, recoverReviewsOnStartup, recoverUatSessionsOnStartup, refreshVerifyStage, rejectVisualResult, resolveUatRecordingPath, resolveVisualFilePath, retireUatScript, saveIntakeDoc, sendBack, setChecklistItem, setUatAppConfig, setVisualScreenList, startCrossReview, startGateRun, startImpactRun, startMilestoneRelease, startScriptRecording, startUatSession, startVisualRun, stopAllGateRuns, stopAllImpactRuns, stopAllUatSessions, stopUatSession, syncPlanTasksToDb, TaskRunner, uatScreenshot, type UatDeps } from "@daedalus/projects";
 import { loadProviders, repoProvidersFile, SessionManager, syncProviders, type AgentSession } from "@daedalus/providers";
 import { SERVICES_KEY, type PipelineStage, type Services, type ServicesHolder } from "./services.js";
 import { toSessionInfo } from "./ws/channel.js";
@@ -48,6 +48,7 @@ export function initServices({ dataDir, repoRoot, port }: ServicesOptions): Serv
   recoverReviewsOnStartup(db);
   recoverGateRunsOnStartup(db);
   recoverUatSessionsOnStartup(db, dataDir);
+  recoverImpactRunsOnStartup(db);
 
   const uatDeps: UatDeps = resolveUatDeps(db, dataDir);
 
@@ -526,6 +527,24 @@ export function initServices({ dataDir, repoRoot, port }: ServicesOptions): Serv
       if (!project) throw new ImportError("No such project.", 404);
       return resolveVisualFilePath({ db, dataDir }, projectId, nameParts);
     },
+    listChangeRequests: async (projectId) => listChangeRequests(db, projectId),
+    getChangeRequest: async (projectId, number) => getChangeRequest(db, projectId, number),
+    createChangeRequest: async (projectId, input) => createChangeRequest(db, projectId, input),
+    createChangeRequestFromFinding: async (projectId, findingId, input) =>
+      createChangeRequestFromFinding(db, projectId, findingId, input),
+    startImpactRun: async (projectId, number) => {
+      const { changeRequestId, number: crNum, promise } = await startImpactRun(
+        { db, dataDir, sessions, providers },
+        projectId,
+        number,
+      );
+      promise.catch(() => undefined);
+      return { changeRequestId, number: crNum };
+    },
+    decideChangeRequest: async (projectId, number, input) =>
+      decideChangeRequest(db, projectId, number, input),
+    addChangeRequestTask: async (projectId, number, input) =>
+      addChangeRequestTask(db, projectId, number, input),
   };
   holder[SERVICES_KEY] = services;
   return services;
@@ -543,6 +562,7 @@ export async function closeServices(): Promise<void> {
       closeAllReviews(services.db),
       stopAllGateRuns(services.db, services.dataDir),
       stopAllUatSessions(services.db, services.dataDir),
+      stopAllImpactRuns(services.db),
     ]);
   } finally {
     services.db.$client.close();

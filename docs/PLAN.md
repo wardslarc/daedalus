@@ -234,7 +234,7 @@ Status changes go through the T5.2 state machine; review and gate records are se
   Each screen is compared with the approved mock's screenshots; the owner accepts (reference updated) or
   rejects (fix task) every difference.
   check: unit + e2e tests — a changed screen shows a difference; accept updates the reference; reject adds a fix task
-- [ ] **T6.7 Change requests** `[gemini]` — [[SPEC#Change requests]]
+- [x] **T6.7 Change requests** `[gemini]` — [[SPEC#Change requests]]
   Capture a CR from Project chat or the inbox as `docs/changes/CR-<n>.md`; decisions and approvals are server
   state. Replace the empty state on `/projects/[id]/changes` with the CR log. Claude writes the impact (spec
   sections, tasks, mock screens, rough task count); the owner decides next milestone (default), reject with a
