@@ -23,6 +23,7 @@ import {
   gateFindings,
   gateRuns,
   projects,
+  releases,
   securityTests,
   shapingState,
   shipChecklistTicks,
@@ -81,6 +82,7 @@ export type ReleaseGateData = {
   uat: UatGateData;
   visual: VisualGateData;
   changeRequests: GateCheckResult;
+  release: typeof releases.$inferSelect | null;
 };
 
 export type AuditRunner = (
@@ -789,6 +791,24 @@ export async function getReleaseGate(
       }
     : null;
 
+  const releaseRow = releaseVersion
+    ? (db
+        .select()
+        .from(releases)
+        .where(
+          and(
+            eq(releases.projectId, project.id),
+            eq(releases.version, releaseVersion),
+          ),
+        )
+        .get() ?? null)
+    : (db
+        .select()
+        .from(releases)
+        .where(eq(releases.projectId, project.id))
+        .orderBy(desc(releases.id))
+        .get() ?? null);
+
   return {
     version: releaseVersion,
     branch: releaseBranch,
@@ -805,6 +825,7 @@ export async function getReleaseGate(
     uat,
     visual,
     changeRequests: changeRequestsLine,
+    release: releaseRow,
   };
 }
 

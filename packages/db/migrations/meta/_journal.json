@@ -99,6 +99,13 @@
       "when": 1796970722090,
       "tag": "0013_panoramic_gauntlet",
       "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "6",
+      "when": 1796972956070,
+      "tag": "0014_short_bloodstrike",
+      "breakpoints": true
     }
   ]
 }

@@ -60,6 +60,7 @@ export function toErrorResponse(err: unknown): Response {
       e.name === "UatError" ||
       e.name === "VisualError" ||
       e.name === "ChangeRequestError" ||
+      e.name === "ShipError" ||
       e.name === "CheckExecError") &&
     typeof e.status === "number"
   ) {

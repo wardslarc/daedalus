@@ -868,5 +868,53 @@ export const visualResults = sqliteTable(
   ],
 );
 
+export const RELEASE_STATUSES = [
+  "accepted",
+  "shipping",
+  "shipped",
+  "push-failed",
+  "handed-off",
+] as const;
+
+export type ReleaseStatus = (typeof RELEASE_STATUSES)[number];
+
+export const releases = sqliteTable(
+  "releases",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    projectId: integer("project_id")
+      .notNull()
+      .references(() => projects.id, { onDelete: "cascade" }),
+    version: text("version").notNull(),
+    milestoneCode: text("milestone_code"),
+    status: text("status", {
+      enum: ["accepted", "shipping", "shipped", "push-failed", "handed-off"],
+    }).notNull(),
+    acceptedAt: text("accepted_at").notNull(),
+    acceptedHeadSha: text("accepted_head_sha").notNull(),
+    mergeSha: text("merge_sha"),
+    tagName: text("tag_name"),
+    pushTargetUrl: text("push_target_url"),
+    remoteOutput: text("remote_output"),
+    mergeRequestUrl: text("merge_request_url"),
+    error: text("error"),
+    shippedAt: text("shipped_at"),
+    createdAt: text("created_at")
+      .notNull()
+      .default(sql`(CURRENT_TIMESTAMP)`),
+  },
+  (table) => [
+    check(
+      "releases_status_check",
+      sql`${table.status} in ('accepted', 'shipping', 'shipped', 'push-failed', 'handed-off')`,
+    ),
+    unique("releases_project_id_version_unique").on(table.projectId, table.version),
+    uniqueIndex("releases_shipping_project_unique")
+      .on(table.projectId)
+      .where(sql`${table.status} = 'shipping'`),
+  ],
+);
+
+
 
 

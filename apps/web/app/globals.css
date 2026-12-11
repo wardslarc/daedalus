@@ -4091,6 +4091,66 @@ dialog.modal-dialog::backdrop {
   border-radius: 8px;
 }
 
+/* Accept & Ship Panel (T6.8, ADR 0027) */
+.release-ship-plan-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.release-ship-summary {
+  margin: 0;
+  font-size: 13.5px;
+  color: var(--ink);
+  line-height: 1.45;
+}
+
+.release-ship-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@media (max-width: 760px) {
+  .release-ship-meta-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.release-ship-local-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13.5px;
+  color: var(--ink);
+  cursor: pointer;
+}
+
+.release-ship-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.release-ship-warn {
+  background-color: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+  color: var(--warn-ink);
+}
+
+.release-mr-link {
+  color: var(--link);
+  text-decoration: underline;
+  word-break: break-all;
+}
+
+.release-mr-link:hover {
+  color: var(--link-hover);
+}
+
+
 
 
 

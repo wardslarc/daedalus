@@ -41,6 +41,7 @@ describe("@daedalus/db", () => {
       "inbox",
       "projects",
       "providers",
+      "releases",
       "review_acks",
       "reviews",
       "runs",

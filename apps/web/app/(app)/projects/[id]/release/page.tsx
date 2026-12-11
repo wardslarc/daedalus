@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useParams } from "next/navigation";
 import { ProjectTabs } from "../../../../components/project-tabs";
 import { postJson } from "../../../../csrf-fetch";
-import type { GateCheckStatus, ReleaseGateData } from "@daedalus/projects";
+import type { GateCheckStatus, ReleaseGateData, ReleaseShipState } from "@daedalus/projects";
 
 type FindingItem = ReleaseGateData["findings"][number];
 
@@ -86,6 +86,13 @@ export default function ReleaseGatePage() {
     busy: boolean;
   } | null>(null);
 
+  // Accept & Ship state (T6.8)
+  const [shipState, setShipState] = useState<ReleaseShipState | null>(null);
+  const [acceptBusy, setAcceptBusy] = useState(false);
+  const [shipBusy, setShipBusy] = useState(false);
+  const [retryBusy, setRetryBusy] = useState(false);
+  const [localOnlyChecked, setLocalOnlyChecked] = useState(false);
+
   const pollTimerRef = useRef<NodeJS.Timeout | null>(null);
 
   const loadGate = useCallback(
@@ -94,13 +101,23 @@ export default function ReleaseGatePage() {
       try {
         if (showLoading) setLoading(true);
         setError(null);
-        const res = await fetch(`/api/projects/${id}/release`, { cache: "no-store" });
+        const [res, shipRes] = await Promise.all([
+          fetch(`/api/projects/${id}/release`, { cache: "no-store" }),
+          fetch(`/api/projects/${id}/release/ship`, { cache: "no-store" }),
+        ]);
         if (!res.ok) {
           const body = (await res.json().catch(() => null)) as { error?: string } | null;
           throw new Error(body?.error || `Failed to load release gate: ${res.statusText}`);
         }
         const data = (await res.json()) as ReleaseGateData;
         setGate(data);
+        if (shipRes.ok) {
+          const shipData = (await shipRes.json()) as ReleaseShipState;
+          setShipState(shipData);
+          if (!shipData.plan.canShipLocalOnly || shipData.plan.targetUrl) {
+            setLocalOnlyChecked(false);
+          }
+        }
       } catch (err) {
         setError(err instanceof Error ? err.message : "Error loading release gate");
       } finally {
@@ -678,6 +695,93 @@ export default function ReleaseGatePage() {
     }
   };
 
+  // Accept release at exact current head SHA (T6.8)
+  const handleAcceptRelease = async () => {
+    const headSha = gate?.headSha;
+    if (!id || acceptBusy || !headSha || gate?.status !== "pass") return;
+    try {
+      setAcceptBusy(true);
+      setActionError(null);
+      setActionSuccess(null);
+      const res = await postJson(`/api/projects/${id}/release/accept`, { headSha });
+      const body = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+      if (!res.ok) {
+        setActionError(body.error || "Failed to accept release.");
+      } else {
+        setActionSuccess(`Release accepted on commit ${headSha.slice(0, 8)}.`);
+      }
+      await loadGate(false);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Failed to accept release.");
+    } finally {
+      setAcceptBusy(false);
+    }
+  };
+
+  // Ship accepted release by profile (T6.8)
+  const handleShipRelease = async () => {
+    if (!id || shipBusy) return;
+    try {
+      setShipBusy(true);
+      setActionError(null);
+      setActionSuccess(null);
+      const payload =
+        shipState?.plan.canShipLocalOnly && !shipState.plan.targetUrl && localOnlyChecked
+          ? { localOnly: true }
+          : {};
+      const res = await postJson(`/api/projects/${id}/release/ship`, payload);
+      const body = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        release?: { status?: string; version?: string };
+      };
+      if (!res.ok) {
+        setActionError(body.error || "Failed to ship release.");
+      } else {
+        setActionSuccess(
+          body.release?.status === "handed-off"
+            ? `Release ${body.release.version ?? ""} handed off to GitLab.`
+            : `Release ${body.release?.version ?? ""} shipped.`,
+        );
+      }
+      await loadGate(false);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Failed to ship release.");
+    } finally {
+      setShipBusy(false);
+    }
+  };
+
+  // Retry a failed push without re-merging (T6.8)
+  const handleRetryPush = async () => {
+    if (!id || retryBusy) return;
+    try {
+      setRetryBusy(true);
+      setActionError(null);
+      setActionSuccess(null);
+      const res = await postJson(`/api/projects/${id}/release/ship/retry`, {});
+      const body = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        release?: { status?: string; version?: string };
+      };
+      if (!res.ok) {
+        setActionError(body.error || "Retry push failed.");
+      } else {
+        setActionSuccess(
+          body.release?.status === "handed-off"
+            ? `Release ${body.release.version ?? ""} handed off to GitLab.`
+            : `Release ${body.release?.version ?? ""} shipped.`,
+        );
+      }
+      await loadGate(false);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Retry push failed.");
+    } finally {
+      setRetryBusy(false);
+    }
+  };
+
   const isVerifyStage = gate?.stage === "verify";
 
   return (
@@ -702,17 +806,53 @@ export default function ReleaseGatePage() {
           <p>{error}</p>
         </div>
       ) : !isVerifyStage ? (
-        /* Before Verify stage: show short notice with count done/total */
-        <div className="empty-state-panel">
-          <p className="empty-state-text">
-            Release moves to Verify when every task of{" "}
-            {gate?.milestoneTasksSummary?.milestoneCode ?? "the active milestone"} is merged
-            {gate?.milestoneTasksSummary
-              ? ` (${gate.milestoneTasksSummary.done}/${gate.milestoneTasksSummary.total} tasks merged)`
-              : ""}
-            .
-          </p>
-          <span className="empty-state-milestone">Stage: Build</span>
+        /* Before Verify stage (or after Ship closed the milestone): show result if shipped, plus build-stage notice */
+        <div className="release-layout">
+          {actionError && (
+            <div className="review-alert review-alert-error" role="alert">
+              {actionError}
+            </div>
+          )}
+          {actionSuccess && (
+            <div className="review-alert review-alert-success" role="status">
+              {actionSuccess}
+            </div>
+          )}
+          {shipState?.release &&
+            (shipState.release.status === "shipped" ||
+              shipState.release.status === "handed-off" ||
+              shipState.release.status === "push-failed") && (
+              <section className="release-section" aria-label="Release ship result">
+                <div className="release-section-header">
+                  <h2>Release {shipState.release.version}</h2>
+                  <ReleaseStatusBadge status={shipState.release.status} />
+                </div>
+                <ReleaseShipResultCard release={shipState.release} />
+                {shipState.release.status === "push-failed" && (
+                  <div className="release-ship-actions">
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      disabled={retryBusy}
+                      onClick={handleRetryPush}
+                    >
+                      {retryBusy ? "Retrying push…" : "Retry push"}
+                    </button>
+                  </div>
+                )}
+              </section>
+            )}
+          <div className="empty-state-panel">
+            <p className="empty-state-text">
+              Release moves to Verify when every task of{" "}
+              {gate?.milestoneTasksSummary?.milestoneCode ?? "the active milestone"} is merged
+              {gate?.milestoneTasksSummary
+                ? ` (${gate.milestoneTasksSummary.done}/${gate.milestoneTasksSummary.total} tasks merged)`
+                : ""}
+              .
+            </p>
+            <span className="empty-state-milestone">Stage: Build</span>
+          </div>
         </div>
       ) : (
         /* In Verify stage: banner, run checks button, checks list, checklist, findings */
@@ -758,6 +898,127 @@ export default function ReleaseGatePage() {
               {gate.status === "running" || runningChecks ? "Running checks…" : "Run checks"}
             </button>
           </div>
+
+          {/* 2b. Accept and Ship (T6.8, ADR 0027) */}
+          <section className="release-section" aria-label="Accept and ship">
+            <div className="release-section-header">
+              <h2>Accept &amp; Ship</h2>
+              <ReleaseStatusBadge status={shipState?.release?.status ?? "unaccepted"} />
+            </div>
+
+            {shipState && (
+              <div className="uat-config-card">
+                <div className="release-ship-plan-header">
+                  <span className="uat-config-label">Ship plan ({shipState.plan.profile})</span>
+                  <span className="finding-badge finding-check-badge">{shipState.plan.mode}</span>
+                </div>
+                <p className="release-ship-summary">{shipState.plan.summary}</p>
+                <div className="release-ship-meta-grid">
+                  <div className="uat-config-row">
+                    <span className="uat-config-label">Target URL</span>
+                    <code className="uat-config-val">
+                      {shipState.plan.targetUrl ?? "None (local only)"}
+                    </code>
+                  </div>
+                  <div className="uat-config-row">
+                    <span className="uat-config-label">Default branch</span>
+                    <code className="uat-config-val">{shipState.plan.defaultBranch}</code>
+                  </div>
+                  <div className="uat-config-row">
+                    <span className="uat-config-label">Release head SHA</span>
+                    <code className="uat-config-val">{gate.headSha ?? "unknown"}</code>
+                  </div>
+                  <div className="uat-config-row">
+                    <span className="uat-config-label">Tag</span>
+                    <code className="uat-config-val">
+                      {shipState.plan.tagName ?? "None (GitLab MR creates merge commit)"}
+                    </code>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {shipState?.headMovedSinceAccept && (
+              <div className="review-alert release-ship-warn" role="status">
+                Release branch head moved after acceptance. Accept the new commit before shipping.
+              </div>
+            )}
+
+            {shipState?.release?.status === "accepted" && !shipState.headMovedSinceAccept && (
+              <div className="release-finding-outcome-details">
+                <span>
+                  <strong>Accepted commit:</strong>{" "}
+                  <code>{shipState.release.acceptedHeadSha}</code>
+                </span>
+                <span>
+                  <strong>Accepted at:</strong>{" "}
+                  {new Date(shipState.release.acceptedAt).toLocaleString()}
+                </span>
+              </div>
+            )}
+
+            {shipState?.plan.canShipLocalOnly &&
+              !shipState.plan.targetUrl &&
+              shipState.release?.status !== "push-failed" && (
+              <label className="release-ship-local-toggle">
+                <input
+                  type="checkbox"
+                  checked={localOnlyChecked}
+                  disabled={shipBusy || acceptBusy}
+                  onChange={(e) => setLocalOnlyChecked(e.target.checked)}
+                />
+                <span>Ship local only (merge and tag locally without pushing)</span>
+              </label>
+            )}
+
+            {shipState?.release &&
+              (shipState.release.status === "push-failed" ||
+                shipState.release.status === "shipped" ||
+                shipState.release.status === "handed-off") && (
+                <ReleaseShipResultCard release={shipState.release} />
+              )}
+
+            <div className="release-ship-actions">
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={gate.status !== "pass" || !shipState?.canAccept || acceptBusy}
+                onClick={handleAcceptRelease}
+              >
+                {acceptBusy ? "Accepting…" : "Accept release"}
+              </button>
+
+              {shipState?.release?.status === "push-failed" ? (
+                <button
+                  type="button"
+                  className="btn-primary"
+                  disabled={retryBusy || shipBusy}
+                  onClick={handleRetryPush}
+                >
+                  {retryBusy ? "Retrying push…" : "Retry push"}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn-primary"
+                  disabled={
+                    !shipState ||
+                    !shipState.canShip ||
+                    shipBusy ||
+                    (!shipState.plan.canShipToRemote &&
+                      !(
+                        shipState.plan.canShipLocalOnly &&
+                        !shipState.plan.targetUrl &&
+                        localOnlyChecked
+                      ))
+                  }
+                  onClick={handleShipRelease}
+                >
+                  {shipBusy ? "Shipping…" : "Ship"}
+                </button>
+              )}
+            </div>
+          </section>
 
           {/* 3. Automatic Security Checks */}
           <section className="release-section" aria-label="Automatic security checks">
@@ -2018,6 +2279,82 @@ export default function ReleaseGatePage() {
         </div>
       )}
     </>
+  );
+}
+
+function isSafeHttpsUrl(raw: string | null | undefined): raw is string {
+  if (!raw || typeof raw !== "string") return false;
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === "https:" && !parsed.username && !parsed.password;
+  } catch {
+    return false;
+  }
+}
+
+function ReleaseStatusBadge({ status }: { status: string }) {
+  const badgeClass =
+    status === "shipped" || status === "handed-off"
+      ? "uat-mark-badge-pass"
+      : status === "push-failed"
+        ? "uat-mark-badge-fail"
+        : status === "accepted" || status === "shipping"
+          ? "uat-mark-badge-retest"
+          : "finding-state-badge";
+  return <span className={`finding-badge ${badgeClass}`}>{status}</span>;
+}
+
+function ReleaseShipResultCard({
+  release,
+}: {
+  release: NonNullable<ReleaseShipState["release"]>;
+}) {
+  const hasSafeMrUrl = isSafeHttpsUrl(release.mergeRequestUrl);
+
+  return (
+    <div className="release-finding-outcome-details">
+      {release.error && (
+        <div className="review-alert review-alert-error" role="alert">
+          {release.error}
+        </div>
+      )}
+      {release.tagName && (
+        <span>
+          <strong>Tag:</strong> <code>{release.tagName}</code>
+        </span>
+      )}
+      {release.mergeSha && (
+        <span>
+          <strong>Merge SHA:</strong> <code>{release.mergeSha}</code>
+        </span>
+      )}
+      {release.pushTargetUrl && (
+        <span>
+          <strong>Remote:</strong> <code>{release.pushTargetUrl}</code>
+        </span>
+      )}
+      {hasSafeMrUrl && release.mergeRequestUrl && (
+        <span>
+          <strong>Merge request:</strong>{" "}
+          <a
+            href={release.mergeRequestUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="release-mr-link"
+          >
+            {release.mergeRequestUrl}
+          </a>
+        </span>
+      )}
+      {release.shippedAt && (
+        <span>
+          <strong>Shipped at:</strong> {new Date(release.shippedAt).toLocaleString()}
+        </span>
+      )}
+      {release.remoteOutput && (
+        <pre className="uat-script-pre">{release.remoteOutput}</pre>
+      )}
+    </div>
   );
 }
 

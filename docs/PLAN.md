@@ -241,7 +241,7 @@ Status changes go through the T5.2 state machine; review and gate records are se
   reason, or into the current milestone (refused once Verify started). Client CRs record who approved and when.
   A release can't ship with an open CR aimed at it.
   check: unit + e2e tests — CR saved and listed; into-current refused during Verify; an open CR blocks Ship
-- [ ] **T6.8 Accept and Ship** `[claude]` — [[SPEC#Pipeline]] [[SPEC#Release gate]] [[SPEC#Profiles]]
+- [x] **T6.8 Accept and Ship** `[claude]` — [[SPEC#Pipeline]] [[SPEC#Release gate]] [[SPEC#Profiles]]
   Ship unlocks only when nothing blocking is open, every UAT item passed, and every accept / defer has a reason;
   the owner's **Accept release** click is required. Ship merges the release branch into `main`, tags it, and
   pushes or hands off by profile (Personal/Client: push to GitHub; Work: GitLab merge request + Kollab handoff

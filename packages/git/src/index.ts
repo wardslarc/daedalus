@@ -4,7 +4,7 @@ import { GitError, stripUserInfo } from "./error.js";
 import { execGit, execGitQuiet } from "./exec.js";
 import { validateBranchName, validateRef } from "./validate.js";
 
-export { GitError } from "./error.js";
+export { GitError, stripUserInfo } from "./error.js";
 export { clone } from "./clone.js";
 export { validateBranchName, validateRef } from "./validate.js";
 
@@ -298,6 +298,23 @@ export async function deleteBranch(dir: string, name: string): Promise<void> {
 }
 
 export { addWorktreeForBranch, mergeCommitNoFf, mergeNoFf, statusPorcelain, worktreeForBranch, type MergeResult } from "./merge.js";
+export {
+  createAnnotatedTag,
+  deleteRef,
+  fetchRefTo,
+  isAncestor,
+  localTagExists,
+  PUSH_TIMEOUT_MS,
+  pushRefs,
+  remoteTagExists,
+  remoteUrls,
+  validateRemoteUrl,
+  validateTagName,
+  verifyAnnotatedTag,
+  type PushRefsOptions,
+  type PushRefsResult,
+  type RemoteUrlsResult,
+} from "./remote.js";
 export {
   execGit,
   execGitQuiet,

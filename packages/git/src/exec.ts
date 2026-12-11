@@ -983,14 +983,16 @@ export async function execGit(args: string[], options: ExecGitOptions): Promise<
     const nodeErr = err as {
       code?: number | string;
       status?: number;
+      stdout?: string;
       stderr?: string;
       message?: string;
     };
     const exitCode = typeof nodeErr.code === "number" ? nodeErr.code : (nodeErr.status ?? null);
+    const rawStdout = typeof nodeErr.stdout === "string" ? nodeErr.stdout : "";
     const rawStderr = typeof nodeErr.stderr === "string" ? nodeErr.stderr : "";
     const cleanStderr = stripUserInfo(rawStderr.trim().slice(0, 2048));
     const cleanMsg = cleanStderr || stripUserInfo(nodeErr.message ?? `git ${args[0] ?? ""} failed`);
-    throw new GitError(cleanMsg, { exitCode, stderr: cleanStderr });
+    throw new GitError(cleanMsg, { exitCode, stderr: cleanStderr, stdout: rawStdout });
   }
 }
 
