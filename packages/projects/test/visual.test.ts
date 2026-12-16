@@ -830,6 +830,12 @@ describe("Visual diff against approved mock (T6.6, ADR 0025)", () => {
       }),
     );
     await startUatSession(depsBillingFixed, projectRow.id);
+    const gateBlockedQueued = await getReleaseGate(db, projectRow, { dataDir });
+    expect(gateBlockedQueued.status).toBe("blocked");
+    expect(gateBlockedQueued.blockedReason).toContain("FIX-1");
+
+    // Mark the fix task done so the gate can pass once the visual diff is resolved.
+    db.update(tasks).set({ status: "done" }).where(eq(tasks.id, billingFindings[0]!.fixTaskId!)).run();
     const gatePass = await getReleaseGate(db, projectRow, { dataDir });
     expect(gatePass.status).toBe("pass");
 

@@ -794,14 +794,43 @@ export async function getReleaseGate(
       checks?.securityTests?.status === "error" ||
       checks?.checklist?.status === "error";
 
+    const taskById = new Map(allTasks.map((t) => [t.id, t]));
+    const isNonBlockingUndecided = (f: ReleaseGateFinding): boolean => {
+      if (f.blocking) return false;
+      if (!f.outcome || f.outcome.trim() === "") return true;
+      if (f.outcome === "fix-task") {
+        const linkedTask = f.fixTaskId !== null ? taskById.get(f.fixTaskId) : undefined;
+        return isFixTaskFinishedOrMissing(f.fixTaskId, linkedTask);
+      }
+      return false;
+    };
+
     const openFindings = findings.filter((f) => f.state === "open");
     const anyUndecidedBlocking = openFindings.some(
       (f) => f.blocking && (!f.outcome || f.outcome.trim() === ""),
     );
-    const anyUndecidedNonBlocking = openFindings.some(
-      (f) => !f.blocking && (!f.outcome || f.outcome.trim() === ""),
-    );
+    const anyUndecidedNonBlocking = openFindings.some(isNonBlockingUndecided);
     const anyOpenBlocking = openFindings.some((f) => f.blocking);
+    const unfinishedTasks = milestoneTasks.filter((t) => t.status !== "done");
+    const openConfirmedNeedingFix = openFindings.filter((f) => {
+      if (isNonBlockingUndecided(f)) return false;
+      const linked = f.sectestFindingId !== null ? sectestById.get(f.sectestFindingId) : undefined;
+      if (isConfirmedHighOrCriticalFinding(f, linked)) {
+        return true;
+      }
+      if (
+        f.needsManualRetest &&
+        linked &&
+        linked.status === "confirmed" &&
+        (linked.severity === "critical" || linked.severity === "high")
+      ) {
+        const isValidManualDecision =
+          (f.outcome === "accept" || f.outcome === "defer") &&
+          Boolean(f.reason && f.reason.trim().length > 0);
+        return !isValidManualDecision;
+      }
+      return false;
+    });
     const anyUnticked = checklist.some((item) => !item.ticked);
     const uatPass = uat.gateLine.status === "pass";
     const visualPass = visual.gateLine.status === "pass";
@@ -809,6 +838,20 @@ export async function getReleaseGate(
 
     if (anyCheckError || anyUndecidedBlocking) {
       status = "blocked";
+    } else if (unfinishedTasks.length > 0 || openConfirmedNeedingFix.length > 0) {
+      status = "blocked";
+      const reasons: string[] = [];
+      if (unfinishedTasks.length > 0) {
+        reasons.push(
+          `Unfinished tasks in this release: ${unfinishedTasks.map((t) => t.code).join(", ")}`,
+        );
+      }
+      if (openConfirmedNeedingFix.length > 0) {
+        reasons.push(
+          "A confirmed high or critical security finding needs its fix before release.",
+        );
+      }
+      blockedReason = reasons.join("; ");
     } else if (anyUndecidedNonBlocking) {
       status = "needs-decision";
     } else if (anyOpenBlocking) {
@@ -1868,6 +1911,59 @@ async function executeGateRun(
 }
 
 /**
+ * Returns true when a finding's linked fix task is missing (`fixTaskId` is null or
+ * no matching task row exists) or has already reached `"done"`.
+ */
+export function isFixTaskFinishedOrMissing(
+  fixTaskId: number | null,
+  linkedTask: Pick<typeof tasks.$inferSelect, "status"> | null | undefined,
+): boolean {
+  if (fixTaskId === null || !linkedTask) {
+    return true;
+  }
+  return linkedTask.status === "done";
+}
+
+/**
+ * Returns true when a gate finding is linked to a confirmed high or critical
+ * `sectest_findings` row and does not have `needsManualRetest` set.
+ */
+export function isConfirmedHighOrCriticalFinding(
+  finding: Pick<typeof gateFindings.$inferSelect, "sectestFindingId" | "needsManualRetest">,
+  linkedSectest: Pick<typeof sectestFindings.$inferSelect, "status" | "severity"> | null | undefined,
+): boolean {
+  if (finding.sectestFindingId === null || !linkedSectest) {
+    return false;
+  }
+  return (
+    linkedSectest.status === "confirmed" &&
+    (linkedSectest.severity === "critical" || linkedSectest.severity === "high") &&
+    !finding.needsManualRetest
+  );
+}
+
+/**
+ * DB-backed variant of `isConfirmedHighOrCriticalFinding` for single-finding checks.
+ */
+export function isGateFindingConfirmedHighOrCritical(
+  db: Pick<DaedalusDb, "select">,
+  finding: Pick<typeof gateFindings.$inferSelect, "sectestFindingId" | "needsManualRetest">,
+): boolean {
+  if (finding.sectestFindingId === null) {
+    return false;
+  }
+  const linkedSectest = db
+    .select({
+      status: sectestFindings.status,
+      severity: sectestFindings.severity,
+    })
+    .from(sectestFindings)
+    .where(eq(sectestFindings.id, finding.sectestFindingId))
+    .get();
+  return isConfirmedHighOrCriticalFinding(finding, linkedSectest);
+}
+
+/**
  * Decide an outcome for a gate finding (SPEC#Gate findings, ADR 0020).
  */
 export async function decideFinding(
@@ -1912,23 +2008,11 @@ export async function decideFinding(
     throw new ReleaseGateError("Blocking findings accept only fix-task.", 400);
   }
 
-  if ((outcome === "accept" || outcome === "defer") && finding.sectestFindingId !== null) {
-    const linkedSectest = db
-      .select()
-      .from(sectestFindings)
-      .where(eq(sectestFindings.id, finding.sectestFindingId))
-      .get();
-    if (
-      linkedSectest &&
-      linkedSectest.status === "confirmed" &&
-      (linkedSectest.severity === "critical" || linkedSectest.severity === "high") &&
-      !finding.needsManualRetest
-    ) {
-      throw new ReleaseGateError(
-        "Confirmed high or critical security findings accept only fix-task.",
-        400,
-      );
-    }
+  if ((outcome === "accept" || outcome === "defer") && isGateFindingConfirmedHighOrCritical(db, finding)) {
+    throw new ReleaseGateError(
+      "Confirmed high or critical security findings accept only fix-task.",
+      400,
+    );
   }
 
   const now = new Date().toISOString();
@@ -1958,7 +2042,11 @@ export async function decideFinding(
   }
 
   // outcome === "fix-task"
-  if (finding.fixTaskId) {
+  const existingFixTask =
+    finding.fixTaskId !== null
+      ? db.select({ status: tasks.status }).from(tasks).where(eq(tasks.id, finding.fixTaskId)).get()
+      : undefined;
+  if (!isFixTaskFinishedOrMissing(finding.fixTaskId, existingFixTask)) {
     throw new ReleaseGateError("Finding already has a fix task.", 409);
   }
 

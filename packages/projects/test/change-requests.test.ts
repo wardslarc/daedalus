@@ -1,18 +1,24 @@
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import {
+  approvedMocks,
   changeRequests,
   gateFindings,
   gateRuns,
   openDb,
   projects,
   providers,
+  sectestFindings,
+  sectestRuns,
   shapingState,
   tasks,
+  visualResults,
+  visualRuns,
   type DaedalusDb,
 } from "@daedalus/db";
 import { shipChecklist } from "@daedalus/core/profiles";
@@ -30,6 +36,7 @@ import {
   createChangeRequest,
   createChangeRequestFromFinding,
   decideChangeRequest,
+  decideFinding,
   getChangeRequestGateLine,
   getReleaseGate,
   getUatState,
@@ -1011,5 +1018,486 @@ describe("Change requests (T6.7, ADR 0026)", () => {
     expect(gateVisualFail.blockedReason).toBe(
       `${gateVisualFail.visual.gateLine.detail}; ${gateVisualFail.changeRequests.detail}`,
     );
+  });
+
+  it("confirmed critical finding -> createChangeRequestFromFinding 400; plausible critical -> CR allowed, then confirmed -> next is 409, reject leaves finding open and undecided and gate not pass", async () => {
+    setupMilestone();
+    await startMilestoneRelease(
+      db,
+      projectRow.id,
+      repoDir,
+      { version: "v1.0", milestoneCode: "M1", defaultBranch: "main" },
+      projectRow,
+    );
+
+    db.update(tasks).set({ status: "done" }).where(eq(tasks.projectId, projectRow.id)).run();
+    const headSha = git(repoDir, "rev-parse", "daedalus/release-v1.0");
+    const defaultSha = git(repoDir, "rev-parse", "main");
+    const now = new Date().toISOString();
+    db.update(shapingState)
+      .set({ activeMilestoneVerifyStartedAt: now })
+      .where(eq(shapingState.projectId, projectRow.id))
+      .run();
+
+    db.insert(gateRuns)
+      .values({
+        projectId: projectRow.id,
+        releaseVersion: "v1.0",
+        headSha,
+        defaultSha,
+        status: "done",
+        checks: {
+          secrets: { status: "pass" },
+          dependencies: { status: "pass" },
+          securityTests: { status: "pass" },
+          checklist: { status: "pass" },
+        },
+        startedAt: now,
+        finishedAt: now,
+      })
+      .run();
+    for (const item of shipChecklist(projectRow.profile)) {
+      await setChecklistItem(db, projectRow.id, item.id, true);
+    }
+
+    const sr = db
+      .insert(sectestRuns)
+      .values({
+        projectId: projectRow.id,
+        releaseVersion: "v1.0",
+        headSha,
+        status: "done",
+        budgets: { maxRequests: 20, maxSeconds: 60, maxBytes: 1024 * 1024 },
+        startedAt: now,
+        endedAt: now,
+      })
+      .returning()
+      .get();
+
+    // 1. Confirmed critical finding -> createChangeRequestFromFinding 400
+    const confirmedSf = db
+      .insert(sectestFindings)
+      .values({
+        runId: sr.id,
+        projectId: projectRow.id,
+        releaseVersion: "v1.0",
+        area: "auth-sessions",
+        severity: "critical",
+        title: "Confirmed critical auth bypass",
+        detail: "Bypass detail",
+        foundByProvider: "claude",
+        status: "confirmed",
+        proof: {
+          exchangeIds: [1],
+          requests: [{ method: "GET", path: "/admin" }],
+          matcher: { status: 200, bodyRegex: "SECRET" },
+        },
+        proofReplayable: true,
+        replayedAt: now,
+      })
+      .returning()
+      .get();
+
+    const confirmedGf = db
+      .insert(gateFindings)
+      .values({
+        projectId: projectRow.id,
+        releaseVersion: "v1.0",
+        check: "security-tests",
+        fingerprint: `sectest:${confirmedSf.id}`,
+        severity: "critical",
+        title: confirmedSf.title,
+        detail: confirmedSf.detail,
+        blocking: false,
+        state: "open",
+        sectestFindingId: confirmedSf.id,
+      })
+      .returning()
+      .get();
+
+    expect(() =>
+      createChangeRequestFromFinding(db, projectRow.id, confirmedGf.id),
+    ).toThrowError(expect.objectContaining({ status: 400 }));
+
+    // Resolve confirmedGf so it doesn't interfere with the plausible finding test below
+    db.update(gateFindings).set({ state: "resolved" }).where(eq(gateFindings.id, confirmedGf.id)).run();
+
+    // 2. Plausible critical -> CR allowed; confirmed afterwards -> next is 409; reject leaves finding open & undecided
+    const plausibleSf = db
+      .insert(sectestFindings)
+      .values({
+        runId: sr.id,
+        projectId: projectRow.id,
+        releaseVersion: "v1.0",
+        area: "injection-traversal",
+        severity: "critical",
+        title: "Plausible critical SQLi",
+        detail: "Needs confirmation",
+        foundByProvider: "claude",
+        status: "plausible",
+        proof: {
+          exchangeIds: [2],
+          requests: [{ method: "GET", path: "/search?q=1" }],
+          matcher: { status: 500 },
+        },
+        proofReplayable: true,
+        replayedAt: now,
+      })
+      .returning()
+      .get();
+
+    const plausibleGf = db
+      .insert(gateFindings)
+      .values({
+        projectId: projectRow.id,
+        releaseVersion: "v1.0",
+        check: "security-tests",
+        fingerprint: `sectest:${plausibleSf.id}`,
+        severity: "critical",
+        title: plausibleSf.title,
+        detail: plausibleSf.detail,
+        blocking: false,
+        state: "open",
+        sectestFindingId: plausibleSf.id,
+      })
+      .returning()
+      .get();
+
+    const { changeRequest: cr } = createChangeRequestFromFinding(db, projectRow.id, plausibleGf.id);
+    expect(cr.status).toBe("new");
+
+    // Finding becomes confirmed afterwards
+    db.update(sectestFindings)
+      .set({ status: "confirmed" })
+      .where(eq(sectestFindings.id, plausibleSf.id))
+      .run();
+
+    // next is 409 and nothing changes
+    expect(() =>
+      decideChangeRequest(db, projectRow.id, cr.number, { decision: "next" }),
+    ).toThrowError(
+      expect.objectContaining({
+        status: 409,
+        message: expect.stringMatching(/withdraw.*fix task/i),
+      }),
+    );
+    const crAfterRefusedNext = db
+      .select()
+      .from(changeRequests)
+      .where(eq(changeRequests.id, cr.id))
+      .get();
+    expect(crAfterRefusedNext?.status).toBe("new");
+    expect(crAfterRefusedNext?.decision).toBeNull();
+
+    // reject closes the CR, leaves finding open & undecided, and gate is not pass
+    const rejected = decideChangeRequest(db, projectRow.id, cr.number, {
+      decision: "reject",
+      reason: "Withdrawing CR to create a fix task for confirmed critical.",
+    });
+    expect(rejected.status).toBe("rejected");
+
+    const findingAfterReject = db
+      .select()
+      .from(gateFindings)
+      .where(eq(gateFindings.id, plausibleGf.id))
+      .get();
+    expect(findingAfterReject?.state).toBe("open");
+    expect(findingAfterReject?.outcome).toBeNull();
+    expect(findingAfterReject?.reason).toBeNull();
+    expect(findingAfterReject?.decidedAt).toBeNull();
+
+    const gateAfterReject = await getReleaseGate(db, projectRow, { dataDir });
+    expect(gateAfterReject.status).not.toBe("pass");
+    expect(gateAfterReject.status).toBe("needs-decision");
+  });
+
+  it("pending CR on a needsManualRetest finding: next -> 409 nothing changed; reject -> finding open & undecided, gate not pass; then accept with reason -> pass", async () => {
+    setupMilestone();
+    await startMilestoneRelease(
+      db,
+      projectRow.id,
+      repoDir,
+      { version: "v1.0", milestoneCode: "M1", defaultBranch: "main" },
+      projectRow,
+    );
+
+    db.update(tasks).set({ status: "done" }).where(eq(tasks.projectId, projectRow.id)).run();
+    const headSha = git(repoDir, "rev-parse", "daedalus/release-v1.0");
+    const defaultSha = git(repoDir, "rev-parse", "main");
+    const now = new Date().toISOString();
+    db.update(shapingState)
+      .set({ activeMilestoneVerifyStartedAt: now })
+      .where(eq(shapingState.projectId, projectRow.id))
+      .run();
+
+    db.insert(gateRuns)
+      .values({
+        projectId: projectRow.id,
+        releaseVersion: "v1.0",
+        headSha,
+        defaultSha,
+        status: "done",
+        checks: {
+          secrets: { status: "pass" },
+          dependencies: { status: "pass" },
+          securityTests: { status: "pass" },
+          checklist: { status: "pass" },
+        },
+        startedAt: now,
+        finishedAt: now,
+      })
+      .run();
+    for (const item of shipChecklist(projectRow.profile)) {
+      await setChecklistItem(db, projectRow.id, item.id, true);
+    }
+
+    const uatDeps: UatDeps = { db, dataDir };
+    const uatState = await getUatState(uatDeps, projectRow.id);
+    for (const item of uatState.items) {
+      await markUatItem(uatDeps, projectRow.id, item.id, { result: "pass", headSha });
+    }
+
+    const mockRow = db
+      .select()
+      .from(approvedMocks)
+      .where(eq(approvedMocks.projectId, projectRow.id))
+      .get();
+    const mockSha =
+      mockRow?.sha256 ??
+      createHash("sha256")
+        .update('<!DOCTYPE html><html><body><div data-screen="home" data-app-path="/">H</div></body></html>', "utf8")
+        .digest("hex");
+    const [vRun] = db
+      .insert(visualRuns)
+      .values({
+        projectId: projectRow.id,
+        releaseVersion: "v1.0",
+        headSha,
+        mockSha256: mockSha,
+        screenSource: "markers",
+        status: "done",
+        startedAt: now,
+        finishedAt: now,
+      })
+      .returning()
+      .all();
+    db.insert(visualResults)
+      .values({
+        runId: vRun!.id,
+        projectId: projectRow.id,
+        screenName: "home",
+        appPath: "/",
+        status: "same",
+        diffRatio: 0,
+        createdAt: now,
+      })
+      .run();
+
+    const sr = db
+      .insert(sectestRuns)
+      .values({
+        projectId: projectRow.id,
+        releaseVersion: "v1.0",
+        headSha,
+        status: "done",
+        budgets: { maxRequests: 20, maxSeconds: 60, maxBytes: 1024 * 1024 },
+        startedAt: now,
+        endedAt: now,
+      })
+      .returning()
+      .get();
+
+    const sf = db
+      .insert(sectestFindings)
+      .values({
+        runId: sr.id,
+        projectId: projectRow.id,
+        releaseVersion: "v1.0",
+        area: "auth-sessions",
+        severity: "critical",
+        title: "Login-gated leak",
+        detail: "Needs manual retest",
+        foundByProvider: "claude",
+        status: "plausible",
+        proof: {
+          exchangeIds: [1],
+          requests: [{ method: "GET", path: "/profile" }],
+          matcher: { status: 200, bodyRegex: "LEAK" },
+        },
+        proofReplayable: false,
+        replayedAt: now,
+      })
+      .returning()
+      .get();
+
+    const gf = db
+      .insert(gateFindings)
+      .values({
+        projectId: projectRow.id,
+        releaseVersion: "v1.0",
+        check: "security-tests",
+        fingerprint: `sectest:${sf.id}`,
+        severity: "critical",
+        title: sf.title,
+        detail: sf.detail,
+        blocking: false,
+        state: "open",
+        sectestFindingId: sf.id,
+      })
+      .returning()
+      .get();
+
+    // CR created while finding was plausible and not yet needsManualRetest
+    const { changeRequest: cr } = createChangeRequestFromFinding(db, projectRow.id, gf.id);
+
+    // Later, finding becomes needsManualRetest (e.g. after fix merged and proof not replayable)
+    db.update(gateFindings)
+      .set({ needsManualRetest: true })
+      .where(eq(gateFindings.id, gf.id))
+      .run();
+
+    // next -> 409 and nothing changes
+    expect(() =>
+      decideChangeRequest(db, projectRow.id, cr.number, { decision: "next" }),
+    ).toThrowError(
+      expect.objectContaining({
+        status: 409,
+        message: expect.stringMatching(/reject.*accept or defer/i),
+      }),
+    );
+    const crAfterRefused = db
+      .select()
+      .from(changeRequests)
+      .where(eq(changeRequests.id, cr.id))
+      .get();
+    expect(crAfterRefused?.status).toBe("new");
+    expect(crAfterRefused?.decision).toBeNull();
+
+    // reject -> CR closed, finding stays open & undecided, gate is not pass
+    const rejected = decideChangeRequest(db, projectRow.id, cr.number, {
+      decision: "reject",
+      reason: "Rejecting CR to enter manual retest decision with reason.",
+    });
+    expect(rejected.status).toBe("rejected");
+
+    const findingAfterReject = db
+      .select()
+      .from(gateFindings)
+      .where(eq(gateFindings.id, gf.id))
+      .get();
+    expect(findingAfterReject?.state).toBe("open");
+    expect(findingAfterReject?.outcome).toBeNull();
+    expect(findingAfterReject?.reason).toBeNull();
+    expect(findingAfterReject?.decidedAt).toBeNull();
+
+    const gateBeforeAccept = await getReleaseGate(db, projectRow, { dataDir });
+    expect(gateBeforeAccept.status).not.toBe("pass");
+    expect(gateBeforeAccept.status).toBe("needs-decision");
+
+    // Accept with a written reason -> pass
+    await decideFinding(db, projectRow.id, gf.id, {
+      outcome: "accept",
+      reason: "Manually retested with session cookie after fix; verified safe.",
+    });
+    const gateAfterAccept = await getReleaseGate(db, projectRow, { dataDir });
+    expect(gateAfterAccept.status).toBe("pass");
+  });
+
+  it("pending CR on a confirmed critical with a queued fix task: reject keeps outcome fix-task", async () => {
+    setupMilestone();
+    await startMilestoneRelease(
+      db,
+      projectRow.id,
+      repoDir,
+      { version: "v1.0", milestoneCode: "M1", defaultBranch: "main" },
+      projectRow,
+    );
+
+    const now = new Date().toISOString();
+    const headSha = git(repoDir, "rev-parse", "daedalus/release-v1.0");
+    db.update(tasks).set({ status: "done" }).where(eq(tasks.projectId, projectRow.id)).run();
+    db.update(shapingState)
+      .set({ activeMilestoneVerifyStartedAt: now })
+      .where(eq(shapingState.projectId, projectRow.id))
+      .run();
+
+    const sr = db
+      .insert(sectestRuns)
+      .values({
+        projectId: projectRow.id,
+        releaseVersion: "v1.0",
+        headSha,
+        status: "done",
+        budgets: { maxRequests: 20, maxSeconds: 60, maxBytes: 1024 * 1024 },
+        startedAt: now,
+        endedAt: now,
+      })
+      .returning()
+      .get();
+
+    const sf = db
+      .insert(sectestFindings)
+      .values({
+        runId: sr.id,
+        projectId: projectRow.id,
+        releaseVersion: "v1.0",
+        area: "auth-sessions",
+        severity: "critical",
+        title: "Critical auth bypass",
+        detail: "Bypass detail",
+        foundByProvider: "claude",
+        status: "plausible",
+        proof: {
+          exchangeIds: [1],
+          requests: [{ method: "GET", path: "/admin" }],
+          matcher: { status: 200, bodyRegex: "SECRET" },
+        },
+        proofReplayable: true,
+        replayedAt: now,
+      })
+      .returning()
+      .get();
+
+    const gf = db
+      .insert(gateFindings)
+      .values({
+        projectId: projectRow.id,
+        releaseVersion: "v1.0",
+        check: "security-tests",
+        fingerprint: `sectest:${sf.id}`,
+        severity: "critical",
+        title: sf.title,
+        detail: sf.detail,
+        blocking: false,
+        state: "open",
+        sectestFindingId: sf.id,
+      })
+      .returning()
+      .get();
+
+    // CR created while plausible, then finding becomes confirmed and gets a queued fix task
+    const { changeRequest: cr } = createChangeRequestFromFinding(db, projectRow.id, gf.id);
+    db.update(sectestFindings).set({ status: "confirmed" }).where(eq(sectestFindings.id, sf.id)).run();
+    const fixRes = await decideFinding(db, projectRow.id, gf.id, {
+      outcome: "fix-task",
+      checkCommand: "echo ok",
+    });
+    expect(fixRes.task?.status).toBe("queued");
+
+    const rejected = decideChangeRequest(db, projectRow.id, cr.number, {
+      decision: "reject",
+      reason: "Rejecting CR; fix task FIX-1 is already queued.",
+    });
+    expect(rejected.status).toBe("rejected");
+
+    const findingAfterReject = db
+      .select()
+      .from(gateFindings)
+      .where(eq(gateFindings.id, gf.id))
+      .get();
+    expect(findingAfterReject?.state).toBe("open");
+    expect(findingAfterReject?.outcome).toBe("fix-task");
+    expect(findingAfterReject?.fixTaskId).toBe(fixRes.task!.id);
+    expect(findingAfterReject?.decidedAt).toBe(fixRes.finding.decidedAt);
   });
 });

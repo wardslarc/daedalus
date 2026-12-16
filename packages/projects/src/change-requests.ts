@@ -24,7 +24,11 @@ import {
 } from "@daedalus/git";
 import { redact, type AgentEvent, type AgentSession, type ProviderEntry, type SessionProject } from "@daedalus/providers";
 import { ParseError } from "./cross-review.js";
-import { refreshVerifyStage } from "./release-gate.js";
+import {
+  isFixTaskFinishedOrMissing,
+  isGateFindingConfirmedHighOrCritical,
+  refreshVerifyStage,
+} from "./release-gate.js";
 import { writeShapingDoc } from "./shaping.js";
 
 export type ChangeRequestSource = "chat" | "changes" | "uat" | "gate-finding";
@@ -443,6 +447,20 @@ export function createChangeRequestFromFinding(
     if (!isUatChangeFinding && finding.blocking) {
       throw new ChangeRequestError(
         "Blocking non-UAT findings cannot become change requests.",
+        400,
+      );
+    }
+
+    if (isGateFindingConfirmedHighOrCritical(tx, finding)) {
+      throw new ChangeRequestError(
+        "Confirmed high or critical security findings require a fix task and cannot become change requests.",
+        400,
+      );
+    }
+
+    if (finding.needsManualRetest) {
+      throw new ChangeRequestError(
+        "Findings needing manual retest require a written reason via decideFinding and cannot become change requests.",
         400,
       );
     }
@@ -1152,6 +1170,33 @@ export function decideChangeRequest(
       throw new ChangeRequestError("Change request has already been decided.", 409);
     }
 
+    let linkedFindingProtected: { fixTaskId: number | null; decidedAt: string | null } | null = null;
+    if (cr.gateFindingId !== null) {
+      const linkedFinding = tx
+        .select()
+        .from(gateFindings)
+        .where(eq(gateFindings.id, cr.gateFindingId))
+        .get();
+      if (linkedFinding) {
+        const isConfirmedHighOrCritical = isGateFindingConfirmedHighOrCritical(tx, linkedFinding);
+        const isManualRetest = Boolean(linkedFinding.needsManualRetest);
+        if (isConfirmedHighOrCritical || isManualRetest) {
+          linkedFindingProtected = {
+            fixTaskId: linkedFinding.fixTaskId,
+            decidedAt: linkedFinding.decidedAt,
+          };
+          if (decision !== "reject") {
+            throw new ChangeRequestError(
+              isManualRetest
+                ? "The linked finding needs manual retest; reject this change request and then accept or defer the finding with a written reason."
+                : "The linked finding is now a confirmed high or critical security finding; withdraw this change request (reject it) and make a fix task.",
+              409,
+            );
+          }
+        }
+      }
+    }
+
     if (decision === "into-current") {
       const shaping = tx
         .select()
@@ -1196,14 +1241,48 @@ export function decideChangeRequest(
       .run();
 
     if (cr.gateFindingId !== null) {
-      tx.update(gateFindings)
-        .set({
-          state: "resolved",
-          outcome: "change-request",
-          decidedAt: now,
-        })
-        .where(eq(gateFindings.id, cr.gateFindingId))
-        .run();
+      if (linkedFindingProtected && decision === "reject") {
+        const existingFixTask =
+          linkedFindingProtected.fixTaskId !== null
+            ? tx
+                .select({ status: tasks.status })
+                .from(tasks)
+                .where(eq(tasks.id, linkedFindingProtected.fixTaskId))
+                .get()
+            : undefined;
+        const hasUnfinishedFixTask = !isFixTaskFinishedOrMissing(
+          linkedFindingProtected.fixTaskId,
+          existingFixTask,
+        );
+
+        tx.update(gateFindings)
+          .set(
+            hasUnfinishedFixTask
+              ? {
+                  state: "open",
+                  outcome: "fix-task",
+                  reason: null,
+                  decidedAt: linkedFindingProtected.decidedAt ?? now,
+                }
+              : {
+                  state: "open",
+                  outcome: null,
+                  reason: null,
+                  decidedAt: null,
+                },
+          )
+          .where(eq(gateFindings.id, cr.gateFindingId))
+          .run();
+      } else {
+        tx.update(gateFindings)
+          .set({
+            state: "resolved",
+            outcome: "change-request",
+            decidedAt: now,
+          })
+          .where(eq(gateFindings.id, cr.gateFindingId))
+          .run();
+      }
     }
 
     return tx

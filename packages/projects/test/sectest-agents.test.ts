@@ -3,7 +3,7 @@
  */
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -32,6 +32,7 @@ import { shipChecklist } from "@daedalus/core/profiles";
 import { SessionManager, type ProviderEntry } from "@daedalus/providers";
 import {
   approveTask,
+  buildPlannerPrompt,
   createChangeRequestFromFinding,
   decideFinding,
   getActiveSectestRun,
@@ -1923,5 +1924,101 @@ describe("Security test agents & proof replay (T6.9b, ADR 0028)", () => {
       expect(result.findings[0]?.area).toBe("auth-sessions");
       expect(result.findings[0]?.status).toBe("confirmed");
     }, 45_000);
+
+    it("planner prompt refuses symlinked docs/SPEC.md and symlinked docs/ (run goes on) and redacts secrets in normal SPEC.md", async () => {
+      const outsideDir = mkdtempSync(join(tmpdir(), "daedalus-outside-spec-"));
+      try {
+        const marker = "OUTSIDE_SECRET_MARKER_DO_NOT_LEAK_9999";
+        const outsideFile = join(outsideDir, "secret.txt");
+        writeFileSync(outsideFile, marker, "utf8");
+        writeFileSync(join(outsideDir, "SPEC.md"), marker, "utf8");
+
+        // 1. docs/SPEC.md as symlink to outside file
+        const wt1 = mkdtempSync(join(tmpdir(), "daedalus-wt-file-sym-"));
+        try {
+          mkdirSync(join(wt1, "docs"), { recursive: true });
+          symlinkSync(outsideFile, join(wt1, "docs", "SPEC.md"));
+          const prompt1 = buildPlannerPrompt(wt1, ["auth-sessions"]);
+          expect(prompt1).not.toContain(marker);
+          expect(prompt1).toContain("(No docs/SPEC.md found)");
+        } finally {
+          rmSync(wt1, { recursive: true, force: true });
+        }
+
+        // 2. docs/ as symlink to outside dir
+        const wt2 = mkdtempSync(join(tmpdir(), "daedalus-wt-dir-sym-"));
+        try {
+          symlinkSync(outsideDir, join(wt2, "docs"));
+          const prompt2 = buildPlannerPrompt(wt2, ["auth-sessions"]);
+          expect(prompt2).not.toContain(marker);
+          expect(prompt2).toContain("(No docs/SPEC.md found)");
+        } finally {
+          rmSync(wt2, { recursive: true, force: true });
+        }
+
+        // 3. Normal SPEC.md with secret-like string is redacted
+        const wt3 = mkdtempSync(join(tmpdir(), "daedalus-wt-normal-"));
+        try {
+          mkdirSync(join(wt3, "docs"), { recursive: true });
+          const fakeSecret = "sk-ant-api03-plannersecretkey1234567890abcdef";
+          writeFileSync(
+            join(wt3, "docs", "SPEC.md"),
+            `# Spec\nAuth key: ${fakeSecret}\n`,
+            "utf8",
+          );
+          const prompt3 = buildPlannerPrompt(wt3, ["auth-sessions"]);
+          expect(prompt3).not.toContain(fakeSecret);
+          expect(prompt3).toContain("# Spec");
+        } finally {
+          rmSync(wt3, { recursive: true, force: true });
+        }
+
+        // 4. Full runSecurityTest with committed symlinked docs/SPEC.md -> marker not in prompt and run finishes done
+        const project = seedProjectWithVulnApp({ profile: "work", geminiAllowed: false });
+        g(repoDir, "checkout", "daedalus/release-v1.0");
+        mkdirSync(join(repoDir, "docs"), { recursive: true });
+        rmSync(join(repoDir, "docs", "SPEC.md"), { force: true });
+        symlinkSync(outsideFile, join(repoDir, "docs", "SPEC.md"));
+        g(repoDir, "add", "docs/SPEC.md");
+        g(repoDir, "commit", "-m", "commit symlinked SPEC.md");
+        g(repoDir, "checkout", "main");
+
+        const capturedPlannerPrompts: string[] = [];
+        const origStart = sessions.start.bind(sessions);
+        const wrappedSessions = Object.create(sessions) as SessionManager;
+        wrappedSessions.start = async (...args) => {
+          const s = await origStart(...args);
+          const origPrompt = s.prompt.bind(s);
+          s.prompt = async (promptText: string) => {
+            if (promptText.startsWith("[Sectest planner]")) {
+              capturedPlannerPrompts.push(promptText);
+            }
+            return origPrompt(promptText);
+          };
+          return s;
+        };
+
+        const result = await runSecurityTest(
+          {
+            db,
+            dataDir,
+            sessions: wrappedSessions,
+            availableProviders: ["claude"],
+            areas: ["auth-sessions"],
+            startupTimeoutMs: 10_000,
+            killGraceMs: 200,
+          },
+          project.id,
+          { maxRequests: 20, maxSeconds: 60, maxBytes: 1024 * 1024 },
+        );
+
+        expect(result.run.status).toBe("done");
+        expect(capturedPlannerPrompts.length).toBe(1);
+        expect(capturedPlannerPrompts[0]).not.toContain(marker);
+        expect(capturedPlannerPrompts[0]).toContain("(No docs/SPEC.md found)");
+      } finally {
+        rmSync(outsideDir, { recursive: true, force: true });
+      }
+    }, 30_000);
   });
 });

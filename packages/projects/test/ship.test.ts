@@ -23,6 +23,7 @@ import { shipChecklist } from "@daedalus/core/profiles";
 import { GitError } from "@daedalus/git";
 import {
   acceptRelease,
+  decideFinding,
   getReleaseGate,
   getReleaseState,
   recoverReleasesOnStartup,
@@ -1033,5 +1034,36 @@ describe("Accept and Ship (T6.8, ADR 0027)", () => {
     expect(pushCalls).toBe(0);
     const after = db.select().from(releases).where(eq(releases.id, failed.id)).get();
     expect(after?.status).toBe("push-failed");
+  });
+
+  it("acceptRelease is refused while a fix task is queued", async () => {
+    const { project, headSha } = seedProjectAndPassingGate();
+    const finding = db
+      .insert(gateFindings)
+      .values({
+        projectId: project.id,
+        releaseVersion: "v1.0",
+        check: "dependencies",
+        severity: "moderate",
+        title: "Moderate advisory",
+        detail: "Upgrade dependency",
+        blocking: false,
+        state: "open",
+        fingerprint: "dep-fix-task-accept-block",
+      })
+      .returning()
+      .get();
+
+    const decided = await decideFinding(db, project.id, finding.id, {
+      outcome: "fix-task",
+      checkCommand: "echo ok",
+    });
+    expect(decided.task?.status).toBe("queued");
+
+    await expect(acceptRelease(makeDeps(), project.id, { headSha })).rejects.toMatchObject({
+      name: "ShipError",
+      status: 409,
+      message: expect.stringContaining(decided.task!.code),
+    });
   });
 });

@@ -4,8 +4,6 @@
  * planner to build an area checklist, then runs one worker per area under the
  * `tools-only` permission policy with Daedalus's MCP server as its only MCP entry.
  */
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
 import { and, desc, eq } from "drizzle-orm";
 import { effectiveGeminiAllowed, rulesFor } from "@daedalus/core/profiles";
 import type {
@@ -42,6 +40,7 @@ import {
 } from "./runs.js";
 export { syncSectestFindingsToGate };
 import { discoverRoutes } from "./tools-server.js";
+import { readShapingDoc, SHAPING_DOCS } from "../shaping.js";
 
 const DEFAULT_PROMPT_TIMEOUT_MS = 600_000;
 const SECTEST_MCP_TOOLS = [
@@ -294,11 +293,16 @@ export function parsePlannerChecklist(
   }
 }
 
-function buildPlannerPrompt(worktreeDir: string, areas: readonly SectestArea[]): string {
-  const specPath = join(worktreeDir, "docs", "SPEC.md");
-  const specSnippet = existsSync(specPath)
-    ? readFileSync(specPath, "utf8").slice(0, 8000)
-    : "(No docs/SPEC.md found)";
+export function buildPlannerPrompt(worktreeDir: string, areas: readonly SectestArea[]): string {
+  let specSnippet = "(No docs/SPEC.md found)";
+  try {
+    const specDoc = readShapingDoc(worktreeDir, SHAPING_DOCS.spec);
+    if (specDoc.exists && specDoc.content !== null) {
+      specSnippet = redact(specDoc.content).slice(0, 8000);
+    }
+  } catch {
+    // Refused (e.g. symlink, hardlink, non-regular file, or path escape): treat as missing.
+  }
   const routes = discoverRoutes(worktreeDir).slice(0, 80);
   const routeLines =
     routes.length > 0

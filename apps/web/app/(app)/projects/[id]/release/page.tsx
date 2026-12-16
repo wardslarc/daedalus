@@ -2597,7 +2597,11 @@ function FindingCard({
     !finding.needsManualRetest;
   const canAcceptOrDefer = !isBlocking && !isConfirmedHighOrCritical;
   const isCrEligible =
-    isOpen && ((finding.check === "uat" && finding.outcome === "change-request") || !isBlocking);
+    isOpen &&
+    !isConfirmedHighOrCritical &&
+    !finding.needsManualRetest &&
+    ((finding.check === "uat" && finding.outcome === "change-request") ||
+      (!isBlocking && finding.outcome === null));
 
   return (
     <div

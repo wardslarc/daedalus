@@ -13,9 +13,13 @@ import {
   projects,
   providers,
   runs,
+  sectestFindings,
+  sectestRuns,
   securityTests,
   shapingState,
+  shipChecklistTicks,
   tasks,
+  visualResults,
   visualRuns,
   type DaedalusDb,
   type GateRunChecks,
@@ -24,6 +28,7 @@ import {
   ackGate,
   approveTask,
   buildAuditEnv,
+  createChangeRequestFromFinding,
   decideFinding,
   getReleaseGate,
   getReview,
@@ -419,10 +424,17 @@ describe("Release gate and automatic security checks (T6.3, SPEC#Release gate)",
     expect(modFinding?.blocking).toBe(false);
 
     // Resolve high finding via fix-task so we can test moderate outcome decisions
-    await decideFinding(db, projectRow.id, highFinding!.id, {
+    const highFix = await decideFinding(db, projectRow.id, highFinding!.id, {
       outcome: "fix-task",
       checkCommand: "pnpm audit",
     });
+
+    const gateBlocked = await getReleaseGate(db, projectRow);
+    expect(gateBlocked.status).toBe("blocked");
+    expect(gateBlocked.blockedReason).toContain(highFix.task!.code);
+
+    // Mark the fix task done so the gate advances to the undecided moderate finding.
+    db.update(tasks).set({ status: "done" }).where(eq(tasks.id, highFix.task!.id)).run();
 
     // Gate should now be "needs-decision" because moderate is undecided
     const gateBefore = await getReleaseGate(db, projectRow);
@@ -1880,6 +1892,538 @@ packages:
         expect(res.findings.length).toBe(1);
         expect(res.findings[0]?.severity).toBe("low");
       }
+    });
+  });
+
+  describe("fix-gate-bypass regressions", () => {
+    function seedPassingGateBase(): { headSha: string; defaultSha: string; now: string } {
+      const now = new Date().toISOString();
+      const headSha = git(repoDir, "rev-parse", "daedalus/release-v1.0");
+      const defaultSha = git(repoDir, "rev-parse", "main");
+
+      db.update(shapingState)
+        .set({ activeMilestoneVerifyStartedAt: now })
+        .where(eq(shapingState.projectId, projectRow.id))
+        .run();
+
+      db.insert(tasks)
+        .values({
+          projectId: projectRow.id,
+          code: "T1.1",
+          title: "Initial task",
+          status: "done",
+          milestoneCode: "M1",
+          frozenAt: now,
+        })
+        .run();
+
+      db.insert(gateRuns)
+        .values({
+          projectId: projectRow.id,
+          releaseVersion: "v1.0",
+          headSha,
+          defaultSha,
+          status: "done",
+          checks: {
+            secrets: { status: "pass" },
+            dependencies: { status: "pass" },
+            securityTests: { status: "pass" },
+            checklist: { status: "pass" },
+          },
+          startedAt: now,
+          finishedAt: now,
+        })
+        .run();
+
+      for (const item of shipChecklist(projectRow.profile)) {
+        db.insert(shipChecklistTicks)
+          .values({
+            projectId: projectRow.id,
+            releaseVersion: "v1.0",
+            itemId: item.id,
+            tickedAt: now,
+          })
+          .run();
+      }
+
+      const mockHtml =
+        '<!DOCTYPE html><html><body><div data-screen="home" data-app-path="/">H</div></body></html>';
+      const mockSha = createHash("sha256").update(mockHtml, "utf8").digest("hex");
+      db.insert(approvedMocks)
+        .values({
+          projectId: projectRow.id,
+          releaseVersion: "v1.0",
+          html: mockHtml,
+          sha256: mockSha,
+          source: "start-milestone",
+          confirmedBy: "Owner",
+          confirmedAt: now,
+          createdAt: now,
+        })
+        .run();
+
+      const [vRun] = db
+        .insert(visualRuns)
+        .values({
+          projectId: projectRow.id,
+          releaseVersion: "v1.0",
+          headSha,
+          mockSha256: mockSha,
+          screenSource: "markers",
+          status: "done",
+          startedAt: now,
+          finishedAt: now,
+        })
+        .returning()
+        .all();
+
+      db.insert(visualResults)
+        .values({
+          runId: vRun!.id,
+          projectId: projectRow.id,
+          screenName: "home",
+          appPath: "/",
+          status: "same",
+          diffRatio: 0,
+          createdAt: now,
+        })
+        .run();
+
+      return { headSha, defaultSha, now };
+    }
+
+    it("confirmed critical finding: undecided -> needs-decision; fix task queued -> blocked (also after new gate run); task done and finding resolved -> pass", async () => {
+      const { headSha, defaultSha, now } = seedPassingGateBase();
+
+      const sr = db
+        .insert(sectestRuns)
+        .values({
+          projectId: projectRow.id,
+          releaseVersion: "v1.0",
+          headSha,
+          status: "done",
+          budgets: { maxRequests: 20, maxSeconds: 60, maxBytes: 1024 * 1024 },
+          startedAt: now,
+          endedAt: now,
+        })
+        .returning()
+        .get();
+
+      const sf = db
+        .insert(sectestFindings)
+        .values({
+          runId: sr.id,
+          projectId: projectRow.id,
+          releaseVersion: "v1.0",
+          area: "auth-sessions",
+          severity: "critical",
+          title: "Unauthenticated admin endpoint",
+          detail: "GET /admin returns secrets",
+          foundByProvider: "claude",
+          status: "confirmed",
+          proof: {
+            exchangeIds: [1],
+            requests: [{ method: "GET", path: "/admin" }],
+            matcher: { status: 200, bodyRegex: "SECRET" },
+          },
+          proofReplayable: true,
+          replayedAt: now,
+        })
+        .returning()
+        .get();
+
+      const gf = db
+        .insert(gateFindings)
+        .values({
+          projectId: projectRow.id,
+          releaseVersion: "v1.0",
+          check: "security-tests",
+          fingerprint: `sectest:${sf.id}`,
+          severity: "critical",
+          title: sf.title,
+          detail: sf.detail,
+          blocking: false,
+          state: "open",
+          sectestFindingId: sf.id,
+        })
+        .returning()
+        .get();
+
+      const gateUndecided = await getReleaseGate(db, projectRow, { dataDir });
+      expect(gateUndecided.status).toBe("needs-decision");
+
+      const decided = await decideFinding(db, projectRow.id, gf.id, {
+        outcome: "fix-task",
+        checkCommand: "echo ok",
+      });
+      expect(decided.task?.code).toBe("FIX-1");
+      expect(decided.task?.status).toBe("queued");
+
+      const gateQueued = await getReleaseGate(db, projectRow, { dataDir });
+      expect(gateQueued.stage).toBe("verify");
+      expect(gateQueued.status).toBe("blocked");
+      expect(gateQueued.blockedReason).toContain("FIX-1");
+
+      // Also after a new gate run while FIX-1 is still queued
+      db.insert(gateRuns)
+        .values({
+          projectId: projectRow.id,
+          releaseVersion: "v1.0",
+          headSha,
+          defaultSha,
+          status: "done",
+          checks: {
+            secrets: { status: "pass" },
+            dependencies: { status: "pass" },
+            securityTests: { status: "pass" },
+            checklist: { status: "pass" },
+          },
+          startedAt: now,
+          finishedAt: now,
+        })
+        .run();
+
+      const gateAfterNewRun = await getReleaseGate(db, projectRow, { dataDir });
+      expect(gateAfterNewRun.status).toBe("blocked");
+      expect(gateAfterNewRun.blockedReason).toContain("FIX-1");
+
+      // Mark FIX-1 done and resolve the finding -> pass
+      db.update(tasks).set({ status: "done" }).where(eq(tasks.id, decided.task!.id)).run();
+      db.update(gateFindings).set({ state: "resolved" }).where(eq(gateFindings.id, gf.id)).run();
+
+      const gateResolved = await getReleaseGate(db, projectRow, { dataDir });
+      expect(gateResolved.status).toBe("pass");
+    });
+
+    it("moderate dependency finding with a queued fix task -> blocked; accepted with a reason -> pass", async () => {
+      seedPassingGateBase();
+
+      const depWithFix = db
+        .insert(gateFindings)
+        .values({
+          projectId: projectRow.id,
+          releaseVersion: "v1.0",
+          check: "dependencies",
+          fingerprint: "dependencies:pkg-a:1",
+          severity: "moderate",
+          title: "Moderate advisory in pkg-a",
+          detail: "Upgrade pkg-a",
+          blocking: false,
+          state: "open",
+        })
+        .returning()
+        .get();
+
+      const fixRes = await decideFinding(db, projectRow.id, depWithFix.id, {
+        outcome: "fix-task",
+        checkCommand: "pnpm audit",
+      });
+      expect(fixRes.task?.status).toBe("queued");
+
+      const gateBlocked = await getReleaseGate(db, projectRow, { dataDir });
+      expect(gateBlocked.status).toBe("blocked");
+      expect(gateBlocked.blockedReason).toContain(fixRes.task!.code);
+
+      // Now test a moderate dependency finding accepted with a reason -> pass
+      db.update(tasks).set({ status: "done" }).where(eq(tasks.id, fixRes.task!.id)).run();
+      db.update(gateFindings)
+        .set({ state: "resolved" })
+        .where(eq(gateFindings.id, depWithFix.id))
+        .run();
+
+      const depToAccept = db
+        .insert(gateFindings)
+        .values({
+          projectId: projectRow.id,
+          releaseVersion: "v1.0",
+          check: "dependencies",
+          fingerprint: "dependencies:pkg-b:2",
+          severity: "moderate",
+          title: "Moderate advisory in pkg-b",
+          detail: "Dev-only dependency",
+          blocking: false,
+          state: "open",
+        })
+        .returning()
+        .get();
+
+      await decideFinding(db, projectRow.id, depToAccept.id, {
+        outcome: "accept",
+        reason: "Dev-only package not shipped in production bundle.",
+      });
+
+      const gateAccepted = await getReleaseGate(db, projectRow, { dataDir });
+      expect(gateAccepted.status).toBe("pass");
+    });
+
+    it("needsManualRetest: change request -> 400; accept with a reason -> pass", async () => {
+      const { headSha, now } = seedPassingGateBase();
+
+      const sr = db
+        .insert(sectestRuns)
+        .values({
+          projectId: projectRow.id,
+          releaseVersion: "v1.0",
+          headSha,
+          status: "done",
+          budgets: { maxRequests: 20, maxSeconds: 60, maxBytes: 1024 * 1024 },
+          startedAt: now,
+          endedAt: now,
+        })
+        .returning()
+        .get();
+
+      const sf = db
+        .insert(sectestFindings)
+        .values({
+          runId: sr.id,
+          projectId: projectRow.id,
+          releaseVersion: "v1.0",
+          area: "auth-sessions",
+          severity: "critical",
+          title: "Authenticated session issue",
+          detail: "Needs login to replay",
+          foundByProvider: "claude",
+          status: "confirmed",
+          proof: {
+            exchangeIds: [1],
+            requests: [{ method: "GET", path: "/profile" }],
+            matcher: { status: 200, bodyRegex: "TOKEN" },
+          },
+          proofReplayable: false,
+          replayedAt: now,
+        })
+        .returning()
+        .get();
+
+      const gf = db
+        .insert(gateFindings)
+        .values({
+          projectId: projectRow.id,
+          releaseVersion: "v1.0",
+          check: "security-tests",
+          fingerprint: `sectest:${sf.id}`,
+          severity: "critical",
+          title: sf.title,
+          detail: sf.detail,
+          blocking: false,
+          state: "open",
+          sectestFindingId: sf.id,
+          needsManualRetest: true,
+        })
+        .returning()
+        .get();
+
+      expect(() => createChangeRequestFromFinding(db, projectRow.id, gf.id)).toThrowError(
+        expect.objectContaining({ status: 400 }),
+      );
+
+      await decideFinding(db, projectRow.id, gf.id, {
+        outcome: "accept",
+        reason: "Manually retested after login fix; no longer reproduces.",
+      });
+
+      const gateAfterAccept = await getReleaseGate(db, projectRow, { dataDir });
+      expect(gateAfterAccept.status).toBe("pass");
+    });
+
+    it("moderate finding with fix task done and still open -> needs-decision; second fix-task creates FIX-2 and blocks naming FIX-2; accepting another such finding -> pass", async () => {
+      seedPassingGateBase();
+
+      const mod1 = db
+        .insert(gateFindings)
+        .values({
+          projectId: projectRow.id,
+          releaseVersion: "v1.0",
+          check: "dependencies",
+          fingerprint: "dependencies:pkg-mod-1:1",
+          severity: "moderate",
+          title: "Moderate advisory 1",
+          detail: "Still present after FIX-1",
+          blocking: false,
+          state: "open",
+        })
+        .returning()
+        .get();
+
+      const fix1 = await decideFinding(db, projectRow.id, mod1.id, {
+        outcome: "fix-task",
+        checkCommand: "pnpm audit",
+      });
+      expect(fix1.task?.code).toBe("FIX-1");
+
+      // Mark FIX-1 done, but finding remains open after a finished run on current head
+      db.update(tasks).set({ status: "done" }).where(eq(tasks.id, fix1.task!.id)).run();
+
+      const gateNeedsDecision = await getReleaseGate(db, projectRow, { dataDir });
+      expect(gateNeedsDecision.status).toBe("needs-decision");
+
+      // Second fix-task is allowed and creates FIX-2, blocking the gate naming FIX-2
+      const fix2 = await decideFinding(db, projectRow.id, mod1.id, {
+        outcome: "fix-task",
+        checkCommand: "pnpm audit",
+      });
+      expect(fix2.task?.code).toBe("FIX-2");
+      expect(fix2.finding.fixTaskId).toBe(fix2.task!.id);
+
+      const gateBlockedFix2 = await getReleaseGate(db, projectRow, { dataDir });
+      expect(gateBlockedFix2.status).toBe("blocked");
+      expect(gateBlockedFix2.blockedReason).toContain("FIX-2");
+
+      // Resolve mod1 so we can test accepting another moderate finding whose fix task is done
+      db.update(tasks).set({ status: "done" }).where(eq(tasks.id, fix2.task!.id)).run();
+      db.update(gateFindings).set({ state: "resolved" }).where(eq(gateFindings.id, mod1.id)).run();
+
+      const mod2 = db
+        .insert(gateFindings)
+        .values({
+          projectId: projectRow.id,
+          releaseVersion: "v1.0",
+          check: "dependencies",
+          fingerprint: "dependencies:pkg-mod-2:2",
+          severity: "moderate",
+          title: "Moderate advisory 2",
+          detail: "Still present after FIX-3",
+          blocking: false,
+          state: "open",
+        })
+        .returning()
+        .get();
+
+      const fix3 = await decideFinding(db, projectRow.id, mod2.id, {
+        outcome: "fix-task",
+        checkCommand: "pnpm audit",
+      });
+      db.update(tasks).set({ status: "done" }).where(eq(tasks.id, fix3.task!.id)).run();
+
+      expect((await getReleaseGate(db, projectRow, { dataDir })).status).toBe("needs-decision");
+
+      await decideFinding(db, projectRow.id, mod2.id, {
+        outcome: "accept",
+        reason: "Dev-only transitive dependency; acceptable risk for release.",
+      });
+      expect((await getReleaseGate(db, projectRow, { dataDir })).status).toBe("pass");
+    });
+
+    it("blocking finding with fix task done and still open -> blocked and second fix-task allowed; while first task queued -> 409", async () => {
+      seedPassingGateBase();
+
+      const blockingFinding = db
+        .insert(gateFindings)
+        .values({
+          projectId: projectRow.id,
+          releaseVersion: "v1.0",
+          check: "secrets",
+          fingerprint: "secrets:test-key:1",
+          severity: "high",
+          title: "Hardcoded secret",
+          detail: "Secret in config.ts",
+          blocking: true,
+          state: "open",
+        })
+        .returning()
+        .get();
+
+      const fix1 = await decideFinding(db, projectRow.id, blockingFinding.id, {
+        outcome: "fix-task",
+        checkCommand: "echo check",
+      });
+      expect(fix1.task?.code).toBe("FIX-1");
+
+      // While first fix task is still queued -> 409
+      await expect(
+        decideFinding(db, projectRow.id, blockingFinding.id, {
+          outcome: "fix-task",
+          checkCommand: "echo check",
+        }),
+      ).rejects.toMatchObject({ status: 409 });
+
+      // Mark FIX-1 done while finding is still open -> gate stays blocked, second fix-task is allowed
+      db.update(tasks).set({ status: "done" }).where(eq(tasks.id, fix1.task!.id)).run();
+
+      const gateStillBlocked = await getReleaseGate(db, projectRow, { dataDir });
+      expect(gateStillBlocked.status).toBe("blocked");
+
+      const fix2 = await decideFinding(db, projectRow.id, blockingFinding.id, {
+        outcome: "fix-task",
+        checkCommand: "echo check 2",
+      });
+      expect(fix2.task?.code).toBe("FIX-2");
+      expect(fix2.finding.fixTaskId).toBe(fix2.task!.id);
+    });
+
+    it("confirmed critical finding with fix task done and still open -> needs-decision, accept -> 400", async () => {
+      const { headSha, now } = seedPassingGateBase();
+
+      const sr = db
+        .insert(sectestRuns)
+        .values({
+          projectId: projectRow.id,
+          releaseVersion: "v1.0",
+          headSha,
+          status: "done",
+          budgets: { maxRequests: 20, maxSeconds: 60, maxBytes: 1024 * 1024 },
+          startedAt: now,
+          endedAt: now,
+        })
+        .returning()
+        .get();
+
+      const sf = db
+        .insert(sectestFindings)
+        .values({
+          runId: sr.id,
+          projectId: projectRow.id,
+          releaseVersion: "v1.0",
+          area: "auth-sessions",
+          severity: "critical",
+          title: "Confirmed critical auth leak",
+          detail: "Still vulnerable after FIX-1",
+          foundByProvider: "claude",
+          status: "confirmed",
+          proof: {
+            exchangeIds: [1],
+            requests: [{ method: "GET", path: "/admin" }],
+            matcher: { status: 200, bodyRegex: "SECRET" },
+          },
+          proofReplayable: true,
+          replayedAt: now,
+        })
+        .returning()
+        .get();
+
+      const gf = db
+        .insert(gateFindings)
+        .values({
+          projectId: projectRow.id,
+          releaseVersion: "v1.0",
+          check: "security-tests",
+          fingerprint: `sectest:${sf.id}`,
+          severity: "critical",
+          title: sf.title,
+          detail: sf.detail,
+          blocking: false,
+          state: "open",
+          sectestFindingId: sf.id,
+        })
+        .returning()
+        .get();
+
+      const fix1 = await decideFinding(db, projectRow.id, gf.id, {
+        outcome: "fix-task",
+        checkCommand: "echo ok",
+      });
+      db.update(tasks).set({ status: "done" }).where(eq(tasks.id, fix1.task!.id)).run();
+
+      const gateAfterDone = await getReleaseGate(db, projectRow, { dataDir });
+      expect(gateAfterDone.status).toBe("needs-decision");
+
+      await expect(
+        decideFinding(db, projectRow.id, gf.id, {
+          outcome: "accept",
+          reason: "Trying to accept confirmed critical after failed fix",
+        }),
+      ).rejects.toMatchObject({ status: 400 });
     });
   });
 });
