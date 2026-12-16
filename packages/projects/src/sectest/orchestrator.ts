@@ -16,7 +16,6 @@ import type {
 } from "@daedalus/db";
 import {
   SECTEST_AREAS,
-  gateFindings,
   projects,
   sectestExchanges,
   sectestFindings,
@@ -38,11 +37,19 @@ import {
   completeSecurityTestRun,
   getActiveSectestRun,
   startSecurityTestRuntime,
+  syncSectestFindingsToGate,
   type SectestDeps,
 } from "./runs.js";
+export { syncSectestFindingsToGate };
 import { discoverRoutes } from "./tools-server.js";
 
-const DEFAULT_PROMPT_TIMEOUT_MS = 120_000;
+const DEFAULT_PROMPT_TIMEOUT_MS = 600_000;
+const SECTEST_MCP_TOOLS = [
+  "http_request",
+  "get_exchange",
+  "list_routes",
+  "record_finding",
+] as const;
 
 export type SectestProviderPlan = {
   planner: string;
@@ -131,6 +138,7 @@ export type SectestOrchestratorDeps = SectestDeps & {
   availableProviders?: readonly string[];
   areas?: readonly SectestArea[];
   promptTimeoutMs?: number;
+  syncFindings?: (db: DaedalusDb, runId: number) => void;
   onSessionStarted?: (info: {
     role: "planner" | "worker" | "retest";
     area?: SectestArea;
@@ -371,83 +379,6 @@ export function parseRetestDecision(text: string): { confirmed: boolean; notes?:
   return { confirmed: false };
 }
 
-function mapSectestSeverityToGate(
-  severity: "critical" | "high" | "medium" | "low",
-): "critical" | "high" | "moderate" | "low" {
-  return severity === "medium" ? "moderate" : severity;
-}
-
-/**
- * Sync findings from a security test run into `gate_findings` (`check = "security-tests"`).
- * Per ADR 0028, agent security findings are non-blocking and resolved via owner outcomes.
- */
-export function syncSectestFindingsToGate(db: DaedalusDb, runId: number): void {
-  const findings = db
-    .select()
-    .from(sectestFindings)
-    .where(eq(sectestFindings.runId, runId))
-    .all();
-
-  for (const f of findings) {
-    const fingerprint = `sectest:${f.id}`;
-    const firstReq = f.proof.requests[0];
-    const location = firstReq ? `${firstReq.method} ${firstReq.path}` : f.area;
-    const statusLabel = f.retestedByProvider
-      ? `${f.status} (retested by ${f.retestedByProvider})`
-      : f.status;
-    const detailLines = [
-      `Status: ${statusLabel} · Area: ${f.area} · Found by: ${f.foundByProvider}`,
-      f.detail,
-    ];
-    if (f.retestNotes) {
-      detailLines.push(`Retest notes: ${f.retestNotes}`);
-    }
-    const detail = redact(detailLines.join("\n"));
-    const severity = mapSectestSeverityToGate(f.severity);
-
-    const existing = db
-      .select()
-      .from(gateFindings)
-      .where(
-        and(
-          eq(gateFindings.projectId, f.projectId),
-          eq(gateFindings.releaseVersion, f.releaseVersion),
-          eq(gateFindings.fingerprint, fingerprint),
-        ),
-      )
-      .get();
-
-    if (existing) {
-      db.update(gateFindings)
-        .set({
-          severity,
-          title: f.title,
-          detail,
-          location,
-          sectestFindingId: f.id,
-        })
-        .where(eq(gateFindings.id, existing.id))
-        .run();
-    } else {
-      db.insert(gateFindings)
-        .values({
-          projectId: f.projectId,
-          releaseVersion: f.releaseVersion,
-          check: "security-tests",
-          fingerprint,
-          severity,
-          title: f.title,
-          detail,
-          location,
-          blocking: false,
-          state: "open",
-          sectestFindingId: f.id,
-        })
-        .run();
-    }
-  }
-}
-
 export type SecurityTestRunResult = {
   run: typeof sectestRuns.$inferSelect;
   findings: (typeof sectestFindings.$inferSelect)[];
@@ -505,6 +436,7 @@ export async function startSecurityTest(
     const active = getActiveSectestRun(projectId);
     return Boolean(active && active.runId === runId && !active.cancelled && !active.finishing);
   };
+  const runDeadlineMs = Date.now() + Math.max(1, Math.ceil(updatedRun.budgets.maxSeconds * 1000));
 
   const runAgentTurn = async (
     providerId: string,
@@ -518,7 +450,18 @@ export async function startSecurityTest(
     const session = await deps.sessions.start(sessionProject, providerId, {
       permissionPolicy: "tools-only",
       mcpServers: [mcpServer],
+      allowedMcpTools: SECTEST_MCP_TOOLS,
     });
+
+    if (!isRunStillActive()) {
+      await session.stop().catch(() => undefined);
+      return "";
+    }
+
+    const active = getActiveSectestRun(projectId);
+    if (active && active.runId === runId) {
+      active.activeSession = session;
+    }
     deps.onSessionStarted?.({ role, ...(area ? { area } : {}), providerId, session });
 
     const chunks: string[] = [];
@@ -528,16 +471,23 @@ export async function startSecurityTest(
 
     let timer: ReturnType<typeof setTimeout> | null = null;
     try {
+      const remainingBudgetMs = Math.max(1, runDeadlineMs - Date.now());
+      const effectiveTimeoutMs = Math.min(promptTimeoutMs, remainingBudgetMs);
       const timeoutPromise = new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
-          reject(new Error(`Security test ${role} timed out after ${promptTimeoutMs}ms`));
-        }, promptTimeoutMs);
+          reject(new Error(`Security test ${role} timed out after ${effectiveTimeoutMs}ms`));
+        }, effectiveTimeoutMs);
+        timer.unref?.();
       });
       await Promise.race([session.prompt(promptText), timeoutPromise]);
       return chunks.join("");
     } finally {
       if (timer) clearTimeout(timer);
       off();
+      const currentActive = getActiveSectestRun(projectId);
+      if (currentActive && currentActive.runId === runId && currentActive.activeSession === session) {
+        currentActive.activeSession = null;
+      }
       try {
         await session.stop();
       } catch {
@@ -548,32 +498,61 @@ export async function startSecurityTest(
 
   const done = (async (): Promise<SecurityTestRunResult> => {
     let runError: string | undefined;
+    let partialError: string | undefined;
     try {
-      // Phase 1: Planner (Claude)
-      const plannerReply = await runAgentTurn(
-        providerPlan.planner,
-        buildPlannerPrompt(runtime.worktreeDir, targetAreas),
-        "planner",
-      );
-
-      const checklist = parsePlannerChecklist(plannerReply, targetAreas);
-      deps.db
-        .update(sectestRuns)
-        .set({ plannerChecklist: checklist })
-        .where(eq(sectestRuns.id, runId))
-        .run();
-
-      // Phase 2: Workers (one per area)
-      for (let i = 0; i < checklist.length; i += 1) {
-        if (!isRunStillActive()) break;
-        const entry = checklist[i]!;
-        const workerProvider = providerPlan.workers[i % providerPlan.workers.length]!;
-        await runAgentTurn(
-          workerProvider,
-          buildWorkerPrompt(entry.area, entry.items),
-          "worker",
-          entry.area,
+      // Phase 1: Planner (Claude) — failure falls back to default checklist
+      let plannerReply = "";
+      try {
+        plannerReply = await runAgentTurn(
+          providerPlan.planner,
+          buildPlannerPrompt(runtime.worktreeDir, targetAreas),
+          "planner",
         );
+      } catch {
+        plannerReply = "";
+      }
+
+      if (isRunStillActive()) {
+        const checklist = parsePlannerChecklist(plannerReply, targetAreas);
+        deps.db
+          .update(sectestRuns)
+          .set({ plannerChecklist: checklist })
+          .where(eq(sectestRuns.id, runId))
+          .run();
+
+        // Phase 2: Workers (one per area)
+        const failedWorkers: Array<{ area: SectestArea; reason: string }> = [];
+        let attemptedWorkers = 0;
+
+        for (let i = 0; i < checklist.length; i += 1) {
+          if (!isRunStillActive()) break;
+          const entry = checklist[i]!;
+          const workerProvider = providerPlan.workers[i % providerPlan.workers.length]!;
+          attemptedWorkers += 1;
+          try {
+            await runAgentTurn(
+              workerProvider,
+              buildWorkerPrompt(entry.area, entry.items),
+              "worker",
+              entry.area,
+            );
+          } catch (err) {
+            if (!isRunStillActive()) break;
+            const reason = err instanceof Error ? err.message : String(err);
+            failedWorkers.push({ area: entry.area, reason });
+          }
+        }
+
+        if (failedWorkers.length > 0 && isRunStillActive()) {
+          const summary = `Failed areas: ${failedWorkers
+            .map((w) => `${w.area} (${w.reason})`)
+            .join("; ")}`;
+          if (attemptedWorkers > 0 && failedWorkers.length === attemptedWorkers) {
+            runError = summary;
+          } else {
+            partialError = summary;
+          }
+        }
       }
 
       // Phase 3: Other-provider confirmation (T6.9c, ADR 0028)
@@ -630,17 +609,44 @@ export async function startSecurityTest(
     } catch (err) {
       runError = err instanceof Error ? err.message : String(err);
     } finally {
+      let syncError: string | undefined;
       try {
-        syncSectestFindingsToGate(deps.db, runId);
-      } catch {
-        // ignore sync errors during teardown
+        (deps.syncFindings ?? syncSectestFindingsToGate)(deps.db, runId);
+      } catch (err) {
+        syncError = err instanceof Error ? err.message : String(err);
+      }
+      if (syncError) {
+        const syncMsg = `Gate sync failed: ${syncError}`;
+        runError = runError ? `${runError}; ${syncMsg}` : syncMsg;
       }
       await completeSecurityTestRun(
         deps,
         projectId,
         runId,
-        runError ? { status: "error", error: runError } : { status: "done" },
+        runError
+          ? { status: "error", error: runError }
+          : partialError
+            ? { status: "done", error: partialError }
+            : { status: "done" },
       );
+      if (syncError) {
+        const currentRow = deps.db
+          .select()
+          .from(sectestRuns)
+          .where(eq(sectestRuns.id, runId))
+          .get();
+        if (currentRow && (currentRow.status === "stopped" || currentRow.status === "done")) {
+          const syncMsg = redact(`Gate sync failed: ${syncError}`);
+          const combinedError = currentRow.error
+            ? `${currentRow.error}; ${syncMsg}`
+            : syncMsg;
+          deps.db
+            .update(sectestRuns)
+            .set({ error: combinedError.slice(0, 2000) })
+            .where(eq(sectestRuns.id, runId))
+            .run();
+        }
+      }
     }
 
     const finalRun = deps.db

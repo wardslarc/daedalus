@@ -42,6 +42,16 @@
     model, and the test passes only when the matcher no longer matches.
   - **Owner in charge.** The owner starts every run after seeing the budgets and which providers it will use; runs
     can be stopped at any time.
+- **Amended 2026-12-16** (review of T6.9b and T6.9c, checked with real Claude):
+  - `tools-only` also allows once the four Daedalus MCP tools, matched on the adapter's `_meta.claudeCode` tool and server names,
+    never on the title or kind. Sessions load no owner or repo Claude settings and start in `default` mode (ADR 0019).
+  - Only providers with `enforcesPermissions` take part; otherwise Claude does every role, including the retest.
+  - A proof whose stored (redacted) form doesn't reproduce is never saved as a security test; its finding stays open for the
+    owner's retest and written reason. Confirmed high and critical findings otherwise accept only a fix task.
+  - A saved proof passes only when its replay completed. Proxy errors, timeouts, aborted replays and matcher timeouts (regexes run
+    in a worker with a 1 s limit) fail it. A shutdown ends the gate run as `error`.
+  - Findings reach `gate_findings` only once their run has ended. A gate run during a security test reports `error`.
+  - One failed area doesn't end the run. Every way a run ends stops its agents, instances and worktrees.
 - **Consequences:** agents can reach only one origin, and only through Daedalus; anything they claim must replay
   without them. Apps that can't take their port from `PORT` can't be security-tested until they can. The proxy,
   instance and tool server are the security core and are tested on their own first (T6.9a) before any agent uses

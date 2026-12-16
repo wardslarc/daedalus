@@ -335,6 +335,9 @@ export const gateFindings = sqliteTable(
       (): AnySQLiteColumn => sectestFindings.id,
       { onDelete: "set null" },
     ),
+    needsManualRetest: integer("needs_manual_retest", { mode: "boolean" })
+      .notNull()
+      .default(false),
     decidedAt: text("decided_at"),
     firstSeenRunId: integer("first_seen_run_id").references(() => gateRuns.id, {
       onDelete: "set null",
@@ -1072,6 +1075,9 @@ export const sectestFindings = sqliteTable(
       enum: ["reproduced", "confirmed", "plausible"],
     }).notNull(),
     proof: text("proof", { mode: "json" }).$type<SectestProof>().notNull(),
+    proofReplayable: integer("proof_replayable", { mode: "boolean" })
+      .notNull()
+      .default(false),
     replayedAt: text("replayed_at").notNull(),
     createdAt: text("created_at")
       .notNull()

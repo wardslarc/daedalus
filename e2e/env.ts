@@ -28,6 +28,7 @@ const fakeEntry = (id: string, allowedProfiles: string[]) => ({
   roles: ["coder"],
   allowedProfiles,
   version: process.versions.node,
+  enforcesPermissions: true,
 });
 writeFileSync(
   E2E_PROVIDERS_FILE,

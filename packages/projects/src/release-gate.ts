@@ -16,7 +16,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, relative } from "node:path";
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, inArray } from "drizzle-orm";
 import type { DaedalusDb } from "@daedalus/db";
 import {
   changeRequests,
@@ -24,6 +24,8 @@ import {
   gateRuns,
   projects,
   releases,
+  sectestFindings,
+  sectestRuns,
   securityTests,
   shapingState,
   shipChecklistTicks,
@@ -47,11 +49,13 @@ import {
 import { getUatState, type UatGateData } from "./uat.js";
 import { getVisualState, type VisualGateData } from "./visual.js";
 import { getChangeRequestGateLine } from "./change-requests.js";
+import { stopTrackedInstances } from "./sectest/instance.js";
 import {
   replayProofAgainstFreshInstance,
   type ReplayProofOptions,
   type ReplayProofResult,
 } from "./sectest/proof.js";
+import { syncSectestFindingsToGate } from "./sectest/runs.js";
 
 export class ReleaseGateError extends Error {
   override name = "ReleaseGateError";
@@ -72,6 +76,11 @@ export type ReleaseGateStatus =
   | "checklist"
   | "pass";
 
+export type ReleaseGateFinding = typeof gateFindings.$inferSelect & {
+  sectestStatus?: "reproduced" | "confirmed" | "plausible";
+  sectestSeverity?: "critical" | "high" | "medium" | "low";
+};
+
 export type ReleaseGateData = {
   version: string | null;
   branch: string | null;
@@ -82,7 +91,7 @@ export type ReleaseGateData = {
   blockedReason?: string;
   latestRun: typeof gateRuns.$inferSelect | null;
   checks: GateRunChecks | null;
-  findings: Array<typeof gateFindings.$inferSelect>;
+  findings: Array<ReleaseGateFinding>;
   checklist: Array<{ id: string; label: string; ticked: boolean }>;
   milestoneTasksSummary?: { done: number; total: number; milestoneCode: string | null };
   uat: UatGateData;
@@ -111,6 +120,7 @@ export type ReleaseGateDeps = {
   auditRunner?: AuditRunner;
   testRunner?: typeof runCheck;
   replayProof?: (opts: ReplayProofOptions) => Promise<ReplayProofResult>;
+  syncSectestFindings?: (db: DaedalusDb, runId: number) => void;
   onWorktreeCreated?: (path: string) => void;
 };
 
@@ -121,6 +131,7 @@ type ActiveRunRecord = {
   auditDir?: string | null;
   repoPath: string;
   pids: Set<number>;
+  aborted: boolean;
   killAll: () => void;
 };
 
@@ -646,7 +657,7 @@ export async function getReleaseGate(
   }));
 
   // Findings
-  const findings = releaseVersion
+  const rawFindings = releaseVersion
     ? db
         .select()
         .from(gateFindings)
@@ -659,6 +670,30 @@ export async function getReleaseGate(
         .orderBy(desc(gateFindings.id))
         .all()
     : [];
+
+  const sectestIds = rawFindings
+    .map((f) => f.sectestFindingId)
+    .filter((id): id is number => id !== null);
+  const sectestById = new Map<number, typeof sectestFindings.$inferSelect>();
+  if (sectestIds.length > 0) {
+    const sfRows = db
+      .select()
+      .from(sectestFindings)
+      .where(inArray(sectestFindings.id, sectestIds))
+      .all();
+    for (const sf of sfRows) {
+      sectestById.set(sf.id, sf);
+    }
+  }
+  const findings: ReleaseGateFinding[] = rawFindings.map((f) => {
+    const sf = f.sectestFindingId !== null ? sectestById.get(f.sectestFindingId) : undefined;
+    if (!sf) return f;
+    return {
+      ...f,
+      sectestStatus: sf.status,
+      sectestSeverity: sf.severity,
+    };
+  });
 
   // Gate runs
   const runsList = releaseVersion
@@ -967,7 +1002,9 @@ export async function startGateRun(
     auditDir: null,
     repoPath: project.localPath,
     pids,
+    aborted: false,
     killAll: () => {
+      activeRecord.aborted = true;
       for (const p of pids) {
         try {
           process.kill(-p, "SIGKILL");
@@ -1048,6 +1085,32 @@ async function executeGateRun(
   let auditDir: string | null = null;
 
   try {
+    // Sync any un-synced sectest findings for the active release into gate_findings
+    let sectestSyncError: string | null = null;
+    let sectestStillRunning = false;
+    try {
+      const projectSectestRuns = db
+        .select({ id: sectestRuns.id, status: sectestRuns.status })
+        .from(sectestRuns)
+        .where(
+          and(
+            eq(sectestRuns.projectId, project.id),
+            eq(sectestRuns.releaseVersion, releaseVersion),
+          ),
+        )
+        .all();
+      const syncFn = deps.syncSectestFindings ?? syncSectestFindingsToGate;
+      for (const sr of projectSectestRuns) {
+        if (sr.status === "starting" || sr.status === "running") {
+          sectestStillRunning = true;
+          continue;
+        }
+        syncFn(db, sr.id);
+      }
+    } catch (err) {
+      sectestSyncError = redact(err instanceof Error ? err.message : String(err));
+    }
+
     // ----------------------------------------------------
     // CHECK 1: Secrets (no worktree)
     // ----------------------------------------------------
@@ -1287,6 +1350,10 @@ async function executeGateRun(
             (pid) => activeRecord.pids.add(pid),
           );
 
+          if (activeRecord.aborted) {
+            throw new Error("server stopped");
+          }
+
           if (auditRes.timedOut) {
             checks.dependencies = {
               status: "error",
@@ -1393,8 +1460,19 @@ async function executeGateRun(
     // ----------------------------------------------------
     // CHECK 3: Saved Security Tests
     // ----------------------------------------------------
-    try {
-      const tests = db
+    if (sectestStillRunning) {
+      checks.securityTests = {
+        status: "error",
+        detail: "A security test is still running; run the gate again when it ends",
+      };
+    } else if (sectestSyncError) {
+      checks.securityTests = {
+        status: "error",
+        detail: `Failed to sync security test findings: ${sectestSyncError}`,
+      };
+    } else {
+      try {
+        const tests = db
         .select()
         .from(securityTests)
         .where(eq(securityTests.projectId, project.id))
@@ -1408,9 +1486,37 @@ async function executeGateRun(
         const proofReplayer = deps.replayProof ?? replayProofAgainstFreshInstance;
 
         for (const st of tests) {
+          if (activeRecord.aborted) {
+            throw new Error("server stopped");
+          }
           const shortHead = headSha.slice(0, 8);
 
           if (st.kind === "proof") {
+            const linkedFinding =
+              st.sectestFindingId !== null
+                ? db
+                    .select()
+                    .from(sectestFindings)
+                    .where(eq(sectestFindings.id, st.sectestFindingId))
+                    .get()
+                : undefined;
+
+            if (!linkedFinding || !linkedFinding.proofReplayable) {
+              anyTestFailed = true;
+              reportedFindings.push({
+                check: "security-tests",
+                fingerprint: `security-tests:${st.id}:failed`,
+                severity: "critical",
+                title: `Security test failed: ${st.name}`,
+                detail: !linkedFinding
+                  ? "Linked security test finding is missing; cannot verify proof."
+                  : "Saved proof is not replayable automatically (needs login/redacted credentials); cannot verify automatically.",
+                location: `${st.path} @ ${shortHead}`,
+                blocking: true,
+              });
+              continue;
+            }
+
             if (!st.proof || !Array.isArray(st.proof.requests) || st.proof.requests.length === 0 || !st.proof.matcher) {
               anyTestFailed = true;
               reportedFindings.push({
@@ -1450,13 +1556,23 @@ async function executeGateRun(
                 dataDir: deps.dataDir,
                 projectId: project.id,
                 runId,
+                ownerKey: `gate:${runId}`,
                 repoPath,
                 headSha,
                 startCommand: appConfig.startCommand,
                 requests: st.proof.requests,
                 matcher: st.proof.matcher,
                 execGit: gitCmd,
+                shouldAbort: () => activeRecord.aborted,
               });
+
+              if (activeRecord.aborted) {
+                throw new Error("server stopped");
+              }
+
+              if (replayRes.aborted) {
+                throw new Error(replayRes.reason || "Proof replay aborted");
+              }
 
               if (replayRes.errored || replayRes.reproduced) {
                 anyTestFailed = true;
@@ -1474,6 +1590,9 @@ async function executeGateRun(
                 });
               }
             } catch (err) {
+              if (activeRecord.aborted) {
+                throw new Error("server stopped", { cause: err });
+              }
               anyTestFailed = true;
               const errMsg = err instanceof Error ? err.message : String(err);
               reportedFindings.push({
@@ -1527,6 +1646,10 @@ async function executeGateRun(
             onPid: (pid) => activeRecord.pids.add(pid),
           });
 
+          if (activeRecord.aborted) {
+            throw new Error("server stopped");
+          }
+
           if (!runRes.ok || runRes.exitCode !== 0) {
             anyTestFailed = true;
             const outputTail = redact(runRes.output).slice(-4000);
@@ -1553,6 +1676,11 @@ async function executeGateRun(
         status: "error",
         detail: redact(err instanceof Error ? err.message : String(err)),
       };
+    }
+    }
+
+    if (activeRecord.aborted) {
+      throw new Error("server stopped");
     }
 
     // ----------------------------------------------------
@@ -1720,6 +1848,10 @@ async function executeGateRun(
       }
     }
 
+    if (activeRecord.aborted && !unhandledError) {
+      unhandledError = "server stopped";
+    }
+
     const runStatus = unhandledError ? "error" : "done";
     db.update(gateRuns)
       .set({
@@ -1778,6 +1910,25 @@ export async function decideFinding(
 
   if (finding.blocking && (outcome === "accept" || outcome === "defer")) {
     throw new ReleaseGateError("Blocking findings accept only fix-task.", 400);
+  }
+
+  if ((outcome === "accept" || outcome === "defer") && finding.sectestFindingId !== null) {
+    const linkedSectest = db
+      .select()
+      .from(sectestFindings)
+      .where(eq(sectestFindings.id, finding.sectestFindingId))
+      .get();
+    if (
+      linkedSectest &&
+      linkedSectest.status === "confirmed" &&
+      (linkedSectest.severity === "critical" || linkedSectest.severity === "high") &&
+      !finding.needsManualRetest
+    ) {
+      throw new ReleaseGateError(
+        "Confirmed high or critical security findings accept only fix-task.",
+        400,
+      );
+    }
   }
 
   const now = new Date().toISOString();
@@ -1989,6 +2140,9 @@ export function recoverGateRunsOnStartup(db: DaedalusDb): void {
 export async function stopAllGateRuns(db: DaedalusDb, dataDir: string): Promise<void> {
   for (const [, rec] of activeRuns) {
     rec.killAll();
+  }
+  await stopTrackedInstances((inst) => Boolean(inst.ownerKey?.startsWith("gate:")));
+  for (const [, rec] of activeRuns) {
     if (rec.auditDir && existsSync(rec.auditDir)) {
       try {
         rmSync(rec.auditDir, { recursive: true, force: true });

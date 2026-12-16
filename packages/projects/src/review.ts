@@ -1113,7 +1113,7 @@ export async function approveTask(
           .from(sectestFindings)
           .where(eq(sectestFindings.id, gf.sectestFindingId))
           .get();
-        if (sf) {
+        if (sf && sf.proofReplayable) {
           const existingSaved = db
             .select()
             .from(securityTests)
@@ -1141,11 +1141,28 @@ export async function approveTask(
               })
               .run();
           }
+          db.update(gateFindings)
+            .set({ state: "resolved" })
+            .where(eq(gateFindings.id, gf.id))
+            .run();
+        } else {
+          const retestNote =
+            "Proof needs a login, can't be replayed automatically, and needs the owner's retest and written reason.";
+          const updatedDetail = gf.detail
+            ? `${gf.detail}\n\n${retestNote}`
+            : retestNote;
+          db.update(gateFindings)
+            .set({
+              state: "open",
+              outcome: null,
+              fixTaskId: null,
+              decidedAt: null,
+              needsManualRetest: true,
+              detail: updatedDetail,
+            })
+            .where(eq(gateFindings.id, gf.id))
+            .run();
         }
-        db.update(gateFindings)
-          .set({ state: "resolved" })
-          .where(eq(gateFindings.id, gf.id))
-          .run();
       }
     }
 

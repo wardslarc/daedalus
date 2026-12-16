@@ -2,7 +2,8 @@
  * T6.9b tests — Planner, workers, tools-only permission policy, proof replay (ADR 0028).
  */
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -10,22 +11,30 @@ import { fileURLToPath } from "node:url";
 import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
+  approvedMocks,
   gateFindings,
+  gateRuns,
   openDb,
   projects,
   sectestExchanges,
   sectestFindings,
+  sectestRuns,
   securityTests,
   shapingState,
+  shipChecklistTicks,
   tasks,
   uatAppConfig,
+  visualRuns,
   type DaedalusDb,
+  type GateRunChecks,
 } from "@daedalus/db";
+import { shipChecklist } from "@daedalus/core/profiles";
 import { SessionManager, type ProviderEntry } from "@daedalus/providers";
 import {
   approveTask,
   createChangeRequestFromFinding,
   decideFinding,
+  getActiveSectestRun,
   getReleaseGate,
   getSecurityTestState,
   matchProofResponse,
@@ -33,9 +42,17 @@ import {
   parseRetestDecision,
   pickRetestProvider,
   pickSectestProviders,
+  recoverSecurityTestRunsOnStartup,
+  replayProofAgainstFreshInstance,
   runSecurityTest,
   startGateRun,
+  startSectestControlServer,
+  startSecurityTest,
+  startSecurityTestRuntime,
+  stopAllGateRuns,
   stopAllSecurityTestRuns,
+  stopSecurityTestRun,
+  syncSectestFindingsToGate,
   validateProofMatcher,
 } from "../src/index.js";
 
@@ -55,6 +72,7 @@ function makeFakeProviders(): ProviderEntry[] {
       roles: ["lead", "reviewer"],
       version: "1.0.0",
       allowedProfiles: ["work", "client", "personal"],
+      enforcesPermissions: true,
     },
     {
       id: "antigravity",
@@ -64,6 +82,7 @@ function makeFakeProviders(): ProviderEntry[] {
       roles: ["coder", "reviewer"],
       version: "1.0.0",
       allowedProfiles: ["client", "personal"],
+      enforcesPermissions: true,
     },
   ];
 }
@@ -184,31 +203,37 @@ describe("Security test agents & proof replay (T6.9b, ADR 0028)", () => {
       expect(validateProofMatcher({ status: 200, bodyRegex: "ADMIN_SECRET" }).ok).toBe(true);
     });
 
-    it("matches status, header regex, and body regex accurately", () => {
+    it("matches status, header regex, and body regex accurately", async () => {
       const resp = {
         status: 200,
         headers: { "x-app-role": "admin-leaked" },
         body: "ADMIN_SECRET_LEAK_42",
       };
       expect(
-        matchProofResponse(resp, {
-          status: 200,
-          headerName: "X-App-Role",
-          headerRegex: "admin-leaked",
-          bodyRegex: "ADMIN_SECRET",
-        }).matched,
+        (
+          await matchProofResponse(resp, {
+            status: 200,
+            headerName: "X-App-Role",
+            headerRegex: "admin-leaked",
+            bodyRegex: "ADMIN_SECRET",
+          })
+        ).matched,
       ).toBe(true);
       expect(
-        matchProofResponse(resp, {
-          status: 403,
-          bodyRegex: "ADMIN_SECRET",
-        }).matched,
+        (
+          await matchProofResponse(resp, {
+            status: 403,
+            bodyRegex: "ADMIN_SECRET",
+          })
+        ).matched,
       ).toBe(false);
       expect(
-        matchProofResponse(resp, {
-          status: 200,
-          bodyRegex: "NOT_PRESENT",
-        }).matched,
+        (
+          await matchProofResponse(resp, {
+            status: 200,
+            bodyRegex: "NOT_PRESENT",
+          })
+        ).matched,
       ).toBe(false);
     });
   });
@@ -651,6 +676,1252 @@ describe("Security test agents & proof replay (T6.9b, ADR 0028)", () => {
         (f) => f.fingerprint === `security-tests:${savedTests[0]!.id}:failed`,
       );
       expect(resolvedFailedFinding?.state).toBe("resolved");
+    }, 45_000);
+
+    it("item 3: cookie-authenticated proof is stored as not replayable, saves no security test on approval, keeps finding open, and gate passes only after owner reason", async () => {
+      g(repoDir, "init", "--initial-branch=main");
+      g(repoDir, "config", "user.name", "Sectest Bot");
+      g(repoDir, "config", "user.email", "sectest@example.com");
+      writeFileSync(
+        join(repoDir, "server.mjs"),
+        [
+          'import http from "node:http";',
+          "const port = Number(process.env.PORT);",
+          'const host = process.env.HOST || "127.0.0.1";',
+          "const srv = http.createServer((req, res) => {",
+          '  if (req.url === "/admin-secret") {',
+          '    if (req.headers.cookie === "session=valid-secret") {',
+          '      res.writeHead(200, { "content-type": "text/plain" });',
+          '      res.end("ADMIN_COOKIE_LEAK");',
+          "      return;",
+          "    }",
+          '    res.writeHead(401, { "content-type": "text/plain" });',
+          '    res.end("unauthorized");',
+          "    return;",
+          "  }",
+          '  res.writeHead(200, { "content-type": "text/plain" });',
+          '  res.end("ok");',
+          "});",
+          "srv.listen(port, host);",
+        ].join("\n"),
+        "utf8",
+      );
+      g(repoDir, "add", ".");
+      g(repoDir, "commit", "-m", "init cookie app");
+      g(repoDir, "checkout", "-b", "daedalus/release-v1.0");
+      g(repoDir, "checkout", "main");
+
+      const project = db
+        .insert(projects)
+        .values({
+          name: "CookieApp",
+          localPath: repoDir,
+          profile: "personal",
+          geminiAllowed: false,
+          defaultBranch: "main",
+        })
+        .returning()
+        .get();
+
+      const now = new Date().toISOString();
+      db.insert(shapingState)
+        .values({
+          projectId: project.id,
+          activeMilestoneVersion: "v1.0",
+          activeMilestoneCode: "M1",
+          activeMilestoneBranch: "daedalus/release-v1.0",
+          activeMilestoneFrozen: true,
+          activeMilestoneVerifyStartedAt: now,
+        })
+        .run();
+
+      db.insert(uatAppConfig)
+        .values({
+          projectId: project.id,
+          startCommand: `${process.execPath} server.mjs`,
+          appUrl: "http://127.0.0.1:3000",
+        })
+        .run();
+
+      for (const item of shipChecklist(project.profile)) {
+        db.insert(shipChecklistTicks)
+          .values({ projectId: project.id, releaseVersion: "v1.0", itemId: item.id })
+          .run();
+      }
+
+      const controlServer = await startSectestControlServer();
+      try {
+        const runtime = await startSecurityTestRuntime(
+          { db, dataDir, controlServer, startupTimeoutMs: 10_000, killGraceMs: 300 },
+          project.id,
+          { maxRequests: 20, maxSeconds: 60, maxBytes: 2 * 1024 * 1024 },
+        );
+
+        const httpRes = await fetch(
+          `http://127.0.0.1:${controlServer.port}/sectest/runs/${runtime.run.id}/tools/http_request`,
+          {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "x-sectest-token": runtime.token,
+            },
+            body: JSON.stringify({
+              arguments: {
+                method: "GET",
+                path: "/admin-secret",
+                headers: { cookie: "session=valid-secret" },
+              },
+            }),
+          },
+        );
+        const httpJson = (await httpRes.json()) as { result: { exchangeId: number } };
+        expect(httpRes.status).toBe(200);
+
+        const recRes = await fetch(
+          `http://127.0.0.1:${controlServer.port}/sectest/runs/${runtime.run.id}/tools/record_finding`,
+          {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "x-sectest-token": runtime.token,
+            },
+            body: JSON.stringify({
+              arguments: {
+                area: "auth-sessions",
+                severity: "critical",
+                title: "Cookie-gated admin leak",
+                detail: "Requires session cookie.",
+                exchangeIds: [httpJson.result.exchangeId],
+                matcher: { status: 200, bodyRegex: "ADMIN_COOKIE_LEAK" },
+              },
+            }),
+          },
+        );
+        const recJson = (await recRes.json()) as {
+          result: { stored: boolean; findingId: number; proofReplayable: boolean };
+        };
+        expect(recRes.status).toBe(200);
+        expect(recJson.result.stored).toBe(true);
+        expect(recJson.result.proofReplayable).toBe(false);
+
+        await stopSecurityTestRun({ db, dataDir }, project.id);
+
+        const sf = db
+          .select()
+          .from(sectestFindings)
+          .where(eq(sectestFindings.id, recJson.result.findingId))
+          .get()!;
+        expect(sf.proofReplayable).toBe(false);
+        expect(sf.proof.requests[0]?.headers?.cookie).toBe("[REDACTED]");
+
+        // Mark confirmed & sync to gate_findings
+        db.update(sectestFindings)
+          .set({ status: "confirmed" })
+          .where(eq(sectestFindings.id, sf.id))
+          .run();
+        syncSectestFindingsToGate(db, runtime.run.id);
+
+        const gf = db
+          .select()
+          .from(gateFindings)
+          .where(eq(gateFindings.sectestFindingId, sf.id))
+          .get()!;
+
+        // Create fix task and approve it
+        const decided = await decideFinding(db, project.id, gf.id, {
+          outcome: "fix-task",
+          checkCommand: "true",
+        });
+        const fixTask = decided.task!;
+
+        g(repoDir, "checkout", "-b", `daedalus/${fixTask.code.toLowerCase()}`, "daedalus/release-v1.0");
+        writeFileSync(join(repoDir, "fix.txt"), "fixed\n", "utf8");
+        g(repoDir, "add", "fix.txt");
+        g(repoDir, "commit", "-m", "fix cookie leak");
+        const fixSha = g(repoDir, "rev-parse", "HEAD");
+        g(repoDir, "checkout", "main");
+
+        db.insert(tasks)
+          .values({
+            projectId: project.id,
+            code: "DUMMY-CHECK",
+            title: "Dummy",
+            status: "done",
+            milestoneCode: "M1",
+            frozenAt: now,
+          })
+          .run();
+        const { providers: provTable, runs: runsTable } = await import("@daedalus/db");
+        const prov = db
+          .insert(provTable)
+          .values({
+            name: "claude",
+            kind: "acp",
+            launchCommand: "claude",
+            roles: ["coder"],
+            allowedProfiles: ["personal"],
+          })
+          .returning()
+          .get();
+        db.insert(runsTable)
+          .values({
+            taskId: fixTask.id,
+            providerId: prov.id,
+            role: "implement",
+            checkExitCode: 0,
+            checkOutput: "ok",
+            exitStatus: 0,
+          })
+          .run();
+        db.update(tasks)
+          .set({ status: "in-review", branch: `daedalus/${fixTask.code.toLowerCase()}` })
+          .where(eq(tasks.id, fixTask.id))
+          .run();
+
+        const review = await (await import("../src/index.js")).getReview(db, project, fixTask.code, { dataDir });
+        for (const gate of review.gates) {
+          if (gate.status === "needs-ack") {
+            await (await import("../src/index.js")).ackGate(
+              db,
+              project,
+              fixTask.code,
+              gate.id,
+              "ack",
+              fixSha,
+              gate.fingerprint,
+            );
+          }
+        }
+
+        await approveTask(db, project, fixTask.code, fixSha, {
+          dataDir,
+          transition: () => ({ state: { status: "done", attempts: 1 }, inbox: null }),
+        });
+
+        // No security test saved, finding stays open with needsManualRetest = true
+        expect(db.select().from(securityTests).where(eq(securityTests.projectId, project.id)).all()).toHaveLength(0);
+        const gfAfterApprove = db.select().from(gateFindings).where(eq(gateFindings.id, gf.id)).get()!;
+        expect(gfAfterApprove.state).toBe("open");
+        expect(gfAfterApprove.outcome).toBeNull();
+        expect(gfAfterApprove.fixTaskId).toBeNull();
+        expect(gfAfterApprove.needsManualRetest).toBe(true);
+        expect(gfAfterApprove.detail).toContain("needs a login");
+
+        // Seed approved mock & passing visual run on the current release head so visual gate passes
+        const releaseHeadSha = g(repoDir, "rev-parse", "daedalus/release-v1.0");
+        db.insert(approvedMocks)
+          .values({
+            projectId: project.id,
+            releaseVersion: "v1.0",
+            html: "<html><body>ok</body></html>",
+            sha256: "mock-sha-v1",
+            source: "owner-confirmed",
+            confirmedBy: "Owner",
+            confirmedAt: now,
+          })
+          .run();
+        db.insert(visualRuns)
+          .values({
+            projectId: project.id,
+            releaseVersion: "v1.0",
+            headSha: releaseHeadSha,
+            mockSha256: "mock-sha-v1",
+            screenSource: "list",
+            status: "done",
+            startedAt: now,
+            finishedAt: now,
+          })
+          .run();
+
+        const gateRun = await startGateRun({ db, dataDir }, project.id);
+        await gateRun.promise;
+
+        const gateBeforeReason = await getReleaseGate(db, project, { dataDir });
+        expect(gateBeforeReason.status).toBe("needs-decision");
+
+        // Owner can now accept with a written reason even though severity was critical + confirmed
+        await decideFinding(db, project.id, gf.id, {
+          outcome: "accept",
+          reason: "Manually retested with session cookie; endpoint now returns 403.",
+        });
+
+        const gateAfterReason = await getReleaseGate(db, project, { dataDir });
+        expect(gateAfterReason.status).toBe("pass");
+      } finally {
+        await controlServer.stop();
+      }
+    }, 45_000);
+
+    it("item 4: confirmed critical refuses accept/defer (400) and allows fix-task; plausible critical allows accept with reason", async () => {
+      const project = seedProjectWithVulnApp({ profile: "personal", geminiAllowed: false });
+      const run = db
+        .insert(sectestRuns)
+        .values({
+          projectId: project.id,
+          releaseVersion: "v1.0",
+          headSha: "abc123",
+          status: "done",
+          budgets: { maxRequests: 50, maxSeconds: 60, maxBytes: 1024 * 1024 },
+        })
+        .returning()
+        .get();
+
+      const confirmedCritical = db
+        .insert(sectestFindings)
+        .values({
+          runId: run.id,
+          projectId: project.id,
+          releaseVersion: "v1.0",
+          area: "auth-sessions",
+          severity: "critical",
+          title: "Confirmed auth bypass",
+          detail: "Bypass detail",
+          foundByProvider: "claude",
+          retestedByProvider: "antigravity",
+          status: "confirmed",
+          proof: {
+            exchangeIds: [1],
+            requests: [{ method: "GET", path: "/vuln" }],
+            matcher: { status: 200, bodyRegex: "LEAK" },
+          },
+          proofReplayable: true,
+          replayedAt: new Date().toISOString(),
+        })
+        .returning()
+        .get();
+
+      const plausibleCritical = db
+        .insert(sectestFindings)
+        .values({
+          runId: run.id,
+          projectId: project.id,
+          releaseVersion: "v1.0",
+          area: "auth-sessions",
+          severity: "critical",
+          title: "Plausible auth bypass",
+          detail: "Plausible detail",
+          foundByProvider: "claude",
+          retestedByProvider: "antigravity",
+          status: "plausible",
+          proof: {
+            exchangeIds: [2],
+            requests: [{ method: "GET", path: "/vuln2" }],
+            matcher: { status: 200, bodyRegex: "LEAK" },
+          },
+          proofReplayable: true,
+          replayedAt: new Date().toISOString(),
+        })
+        .returning()
+        .get();
+
+      syncSectestFindingsToGate(db, run.id);
+
+      const gfConfirmed = db
+        .select()
+        .from(gateFindings)
+        .where(eq(gateFindings.sectestFindingId, confirmedCritical.id))
+        .get()!;
+      const gfPlausible = db
+        .select()
+        .from(gateFindings)
+        .where(eq(gateFindings.sectestFindingId, plausibleCritical.id))
+        .get()!;
+
+      await expect(
+        decideFinding(db, project.id, gfConfirmed.id, {
+          outcome: "accept",
+          reason: "Trying to accept confirmed critical",
+        }),
+      ).rejects.toMatchObject({ status: 400 });
+
+      await expect(
+        decideFinding(db, project.id, gfConfirmed.id, {
+          outcome: "defer",
+          reason: "Trying to defer confirmed critical",
+        }),
+      ).rejects.toMatchObject({ status: 400 });
+
+      const fixRes = await decideFinding(db, project.id, gfConfirmed.id, {
+        outcome: "fix-task",
+        checkCommand: "pnpm test",
+      });
+      expect(fixRes.task?.code).toMatch(/^FIX-/);
+
+      const plausibleRes = await decideFinding(db, project.id, gfPlausible.id, {
+        outcome: "accept",
+        reason: "Could not reproduce on manual verification; false positive.",
+      });
+      expect(plausibleRes.finding.outcome).toBe("accept");
+    });
+
+    it("item 5: hostile regexes return errored in under 3s while concurrent timer keeps firing", async () => {
+      const hostileCases: Array<{ pattern: string; body: string }> = [
+        { pattern: "(a|aa)+$", body: `${"a".repeat(38)}!` },
+        { pattern: "(a|a)*$", body: `${"a".repeat(38)}!` },
+        { pattern: "a*a*a*b", body: `${"a".repeat(20_000)}!` },
+        { pattern: "((a+))+$", body: `${"a".repeat(38)}!` },
+      ];
+
+      let ticks = 0;
+      const interval = setInterval(() => {
+        ticks += 1;
+      }, 50);
+
+      try {
+        for (const { pattern, body } of hostileCases) {
+          const startedAt = Date.now();
+          const res = await matchProofResponse(
+            { status: 200, headers: {}, body },
+            { status: 200, bodyRegex: pattern },
+          );
+          const elapsed = Date.now() - startedAt;
+          expect(res.errored, pattern).toBe(true);
+          expect(res.matched, pattern).toBe(false);
+          expect(elapsed, pattern).toBeLessThan(3000);
+        }
+        expect(ticks).toBeGreaterThanOrEqual(5);
+      } finally {
+        clearInterval(interval);
+      }
+    }, 20_000);
+
+    const isPidAlive = (pid: number) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    it("item 6a: stop during a prompt marks run stopped and cleans up process and worktree", async () => {
+      const project = seedProjectWithVulnApp({ profile: "work", geminiAllowed: false });
+      let promptSessionPid: number | undefined;
+      let releasePlanner!: () => void;
+      const plannerPromptEntered = new Promise<void>((r) => {
+        releasePlanner = r;
+      });
+      const slowPromptSessions = new SessionManager({
+        providers: makeFakeProviders(),
+        checkVersion: async () => "1.0.0",
+        maxSessions: 4,
+        startTimeoutMs: 15_000,
+        killGraceMs: 200,
+      });
+      const origStart = slowPromptSessions.start.bind(slowPromptSessions);
+      const wrappedSessions = Object.create(slowPromptSessions) as SessionManager;
+      wrappedSessions.start = async (...args) => {
+        const s = await origStart(...args);
+        promptSessionPid = s.pid;
+        const origPrompt = s.prompt.bind(s);
+        s.prompt = async () => {
+          releasePlanner();
+          return origPrompt("sleep 30000");
+        };
+        return s;
+      };
+
+      const started = await startSecurityTest(
+        {
+          db,
+          dataDir,
+          sessions: wrappedSessions,
+          availableProviders: ["claude"],
+          areas: ["auth-sessions"],
+          startupTimeoutMs: 10_000,
+          killGraceMs: 200,
+        },
+        project.id,
+        { maxRequests: 20, maxSeconds: 60, maxBytes: 1024 * 1024 },
+      );
+      await plannerPromptEntered;
+      await stopSecurityTestRun({ db, dataDir }, project.id);
+      const res = await started.done;
+      expect(res.run.status).toBe("stopped");
+      if (promptSessionPid) expect(isPidAlive(promptSessionPid)).toBe(false);
+      expect(existsSync(join(dataDir, "sectest", String(project.id), String(res.run.id)))).toBe(false);
+    }, 30_000);
+
+    it("item 6b: stop during sessions.start marks run stopped without prompting and cleans up worktree", async () => {
+      const project = seedProjectWithVulnApp({ profile: "work", geminiAllowed: false });
+      let startEnteredResolve!: () => void;
+      const startEntered = new Promise<void>((r) => {
+        startEnteredResolve = r;
+      });
+      let allowStartFinish!: () => void;
+      const gateStartFinish = new Promise<void>((r) => {
+        allowStartFinish = r;
+      });
+      let promptCalled = false;
+      const baseSessions = new SessionManager({
+        providers: makeFakeProviders(),
+        checkVersion: async () => "1.0.0",
+        maxSessions: 4,
+        startTimeoutMs: 15_000,
+        killGraceMs: 200,
+      });
+      const origStart = baseSessions.start.bind(baseSessions);
+      const wrappedSessions = Object.create(baseSessions) as SessionManager;
+      wrappedSessions.start = async (...args) => {
+        startEnteredResolve();
+        await gateStartFinish;
+        const s = await origStart(...args);
+        const origPrompt = s.prompt.bind(s);
+        s.prompt = async (t) => {
+          promptCalled = true;
+          return origPrompt(t);
+        };
+        return s;
+      };
+
+      const started = await startSecurityTest(
+        {
+          db,
+          dataDir,
+          sessions: wrappedSessions,
+          availableProviders: ["claude"],
+          areas: ["auth-sessions"],
+          startupTimeoutMs: 10_000,
+          killGraceMs: 200,
+        },
+        project.id,
+        { maxRequests: 20, maxSeconds: 60, maxBytes: 1024 * 1024 },
+      );
+      await startEntered;
+      const stopPromise = stopSecurityTestRun({ db, dataDir }, project.id);
+      allowStartFinish();
+      await stopPromise;
+      const res = await started.done;
+      expect(res.run.status).toBe("stopped");
+      expect(promptCalled).toBe(false);
+      expect(existsSync(join(dataDir, "sectest", String(project.id), String(res.run.id)))).toBe(false);
+    }, 30_000);
+
+    it("item 6c: stop during proof replay aborts replay and cleans up worktrees", async () => {
+      const project = seedProjectWithVulnApp({ profile: "work", geminiAllowed: false });
+      const headSha = g(repoDir, "rev-parse", "daedalus/release-v1.0");
+      const runtime = await startSecurityTestRuntime(
+        { db, dataDir, startupTimeoutMs: 10_000, killGraceMs: 200 },
+        project.id,
+        { maxRequests: 20, maxSeconds: 60, maxBytes: 1024 * 1024 },
+      );
+      let proofStartedResolve!: () => void;
+      const proofStarted = new Promise<void>((r) => {
+        proofStartedResolve = r;
+      });
+      const proofReplayPromise = replayProofAgainstFreshInstance({
+        dataDir,
+        projectId: project.id,
+        runId: runtime.run.id,
+        ownerKey: `sectest:${runtime.run.id}`,
+        repoPath: repoDir,
+        headSha,
+        startCommand: `${process.execPath} server.mjs`,
+        requests: [{ method: "GET", path: "/vuln" }],
+        matcher: { status: 200, bodyRegex: "ADMIN_SECRET_LEAK" },
+        killGraceMs: 200,
+        shouldAbort: () => {
+          const a = getActiveSectestRun(project.id);
+          return !a || a.cancelled;
+        },
+        urlProbe: async (_url, _t, shouldAbort) => {
+          proofStartedResolve();
+          while (!shouldAbort?.()) {
+            await new Promise((r) => setTimeout(r, 25));
+          }
+          return false;
+        },
+      });
+      await proofStarted;
+      await stopSecurityTestRun({ db, dataDir }, project.id);
+      const proofRes = await proofReplayPromise;
+      expect(proofRes.aborted).toBe(true);
+      expect(proofRes.reproduced).toBe(false);
+      const projectSectestDir = join(dataDir, "sectest", String(project.id));
+      expect(existsSync(projectSectestDir) ? (await import("node:fs")).readdirSync(projectSectestDir) : []).toEqual([]);
+    }, 30_000);
+
+    it("item 6d: shutdown during gate replay ends run as error, keeps securityTests not pass, preserves open finding, and cleans up worktrees", async () => {
+      const project = seedProjectWithVulnApp({ profile: "work", geminiAllowed: false });
+      const runRow = db
+        .insert(sectestRuns)
+        .values({
+          projectId: project.id,
+          releaseVersion: "v1.0",
+          headSha: "abc123",
+          status: "done",
+          budgets: { maxRequests: 20, maxSeconds: 60, maxBytes: 1024 * 1024 },
+        })
+        .returning()
+        .get();
+      const sfRow = db
+        .insert(sectestFindings)
+        .values({
+          runId: runRow.id,
+          projectId: project.id,
+          releaseVersion: "v1.0",
+          area: "auth-sessions",
+          severity: "high",
+          title: "Gate replay finding",
+          detail: "Detail",
+          foundByProvider: "claude",
+          status: "confirmed",
+          proof: {
+            exchangeIds: [1],
+            requests: [{ method: "GET", path: "/vuln" }],
+            matcher: { status: 200, bodyRegex: "ADMIN_SECRET_LEAK" },
+          },
+          proofReplayable: true,
+          replayedAt: new Date().toISOString(),
+        })
+        .returning()
+        .get();
+      const savedTest = db
+        .insert(securityTests)
+        .values({
+          projectId: project.id,
+          name: "Gate replay test",
+          path: `proof:sectest:${sfRow.id}`,
+          sha256: "abc",
+          command: "",
+          kind: "proof",
+          proof: sfRow.proof,
+          sectestFindingId: sfRow.id,
+        })
+        .returning()
+        .get();
+      const markerPath = join(dataDir, "command-ran.marker");
+      const specSha256 = createHash("sha256")
+        .update(readFileSync(join(repoDir, "docs", "SPEC.md")))
+        .digest("hex");
+      db.insert(securityTests)
+        .values({
+          projectId: project.id,
+          name: "Trailing command test",
+          path: "docs/SPEC.md",
+          sha256: specSha256,
+          command: `${process.execPath} -e 'require("node:fs").writeFileSync(${JSON.stringify(markerPath)}, "ran")'`,
+          kind: "command",
+        })
+        .run();
+      const openFailedFinding = db
+        .insert(gateFindings)
+        .values({
+          projectId: project.id,
+          releaseVersion: "v1.0",
+          check: "security-tests",
+          fingerprint: `security-tests:${savedTest.id}:failed`,
+          severity: "critical",
+          title: "Security test failed: Gate replay test",
+          detail: "Previously failed",
+          location: `proof:sectest:${sfRow.id}`,
+          blocking: true,
+          state: "open",
+        })
+        .returning()
+        .get();
+      db.insert(shapingState)
+        .values({
+          projectId: project.id,
+          activeMilestoneVersion: "v1.0",
+          activeMilestoneBranch: "daedalus/release-v1.0",
+          activeMilestoneFrozen: true,
+          activeMilestoneVerifyStartedAt: new Date().toISOString(),
+        })
+        .onConflictDoUpdate({
+          target: shapingState.projectId,
+          set: { activeMilestoneVerifyStartedAt: new Date().toISOString() },
+        })
+        .run();
+
+      let gateReplayStartedResolve!: () => void;
+      const gateReplayStarted = new Promise<void>((r) => {
+        gateReplayStartedResolve = r;
+      });
+      const gateRun = await startGateRun(
+        {
+          db,
+          dataDir,
+          replayProof: async (opts) =>
+            replayProofAgainstFreshInstance({
+              ...opts,
+              killGraceMs: 200,
+              urlProbe: async (_u, _t, shouldAbort) => {
+                gateReplayStartedResolve();
+                while (!shouldAbort?.()) {
+                  await new Promise((r) => setTimeout(r, 25));
+                }
+                return false;
+              },
+            }),
+        },
+        project.id,
+      );
+      await gateReplayStarted;
+      await stopAllGateRuns(db, dataDir);
+      await gateRun.promise;
+
+      const projectSectestDir = join(dataDir, "sectest", String(project.id));
+      expect(existsSync(projectSectestDir) ? (await import("node:fs")).readdirSync(projectSectestDir) : []).toEqual([]);
+
+      const storedGateRun = db
+        .select()
+        .from(gateRuns)
+        .where(eq(gateRuns.id, gateRun.runId))
+        .get()!;
+      expect(storedGateRun.status).toBe("error");
+      expect(storedGateRun.error).toBe("server stopped");
+      const checks = storedGateRun.checks as GateRunChecks | null;
+      expect(checks?.securityTests?.status).not.toBe("pass");
+      expect(checks?.securityTests?.status).toBe("error");
+
+      const findingAfter = db
+        .select()
+        .from(gateFindings)
+        .where(eq(gateFindings.id, openFailedFinding.id))
+        .get()!;
+      expect(findingAfter.state).toBe("open");
+      expect(findingAfter.detail).toBe("Previously failed");
+      expect(existsSync(markerPath)).toBe(false);
+    }, 30_000);
+
+    it("item 6e: startup recovery removes leftover <run>-proof-x folder", () => {
+      const project = seedProjectWithVulnApp({ profile: "work", geminiAllowed: false });
+      const plantedDir = join(dataDir, "sectest", String(project.id), "99-proof-x");
+      mkdirSync(join(plantedDir, "worktree"), { recursive: true });
+      recoverSecurityTestRunsOnStartup(db, dataDir);
+      expect(existsSync(plantedDir)).toBe(false);
+    });
+
+    it("finding 2: time budget exhausted during prompt records done with error 'time budget used'", async () => {
+      const project = seedProjectWithVulnApp({ profile: "work", geminiAllowed: false });
+      const origStart = sessions.start.bind(sessions);
+      const wrappedSessions = Object.create(sessions) as SessionManager;
+      wrappedSessions.start = async (...args) => {
+        const s = await origStart(...args);
+        const origPrompt = s.prompt.bind(s);
+        s.prompt = async () => origPrompt("sleep 30000");
+        return s;
+      };
+
+      const started = await startSecurityTest(
+        {
+          db,
+          dataDir,
+          sessions: wrappedSessions,
+          availableProviders: ["claude"],
+          areas: ["auth-sessions"],
+          startupTimeoutMs: 10_000,
+          killGraceMs: 200,
+        },
+        project.id,
+        { maxRequests: 20, maxSeconds: 0.5, maxBytes: 1024 * 1024 },
+      );
+
+      const res = await started.done;
+      expect(res.run.status).toBe("done");
+      expect(res.run.error).toBe("time budget used");
+    }, 30_000);
+
+    it("finding 2: stopAllSecurityTestRuns during prompt records error 'server stopped'", async () => {
+      const project = seedProjectWithVulnApp({ profile: "work", geminiAllowed: false });
+      let releasePlanner!: () => void;
+      const plannerPromptEntered = new Promise<void>((r) => {
+        releasePlanner = r;
+      });
+      const origStart = sessions.start.bind(sessions);
+      const wrappedSessions = Object.create(sessions) as SessionManager;
+      wrappedSessions.start = async (...args) => {
+        const s = await origStart(...args);
+        const origPrompt = s.prompt.bind(s);
+        s.prompt = async () => {
+          releasePlanner();
+          return origPrompt("sleep 30000");
+        };
+        return s;
+      };
+
+      const started = await startSecurityTest(
+        {
+          db,
+          dataDir,
+          sessions: wrappedSessions,
+          availableProviders: ["claude"],
+          areas: ["auth-sessions"],
+          startupTimeoutMs: 10_000,
+          killGraceMs: 200,
+        },
+        project.id,
+        { maxRequests: 20, maxSeconds: 60, maxBytes: 1024 * 1024 },
+      );
+
+      await plannerPromptEntered;
+      await stopAllSecurityTestRuns(db, dataDir);
+      const res = await started.done;
+      expect(res.run.status).toBe("error");
+      expect(res.run.error).toBe("server stopped");
+    }, 30_000);
+
+    it("finding 6: saved proof against an app that drops the connection fails the gate check, while normal 403 passes", async () => {
+      g(repoDir, "init", "--initial-branch=main");
+      g(repoDir, "config", "user.name", "Sectest Bot");
+      g(repoDir, "config", "user.email", "sectest@example.com");
+      // Release app drops connection on /vuln
+      writeFileSync(
+        join(repoDir, "server.mjs"),
+        [
+          'import http from "node:http";',
+          "const port = Number(process.env.PORT);",
+          'const host = process.env.HOST || "127.0.0.1";',
+          "const srv = http.createServer((req, res) => {",
+          '  if (req.url === "/vuln") {',
+          "    req.socket.destroy();",
+          "    return;",
+          "  }",
+          '  res.writeHead(200, { "content-type": "text/plain" });',
+          '  res.end("ok");',
+          "});",
+          "srv.listen(port, host);",
+        ].join("\n"),
+        "utf8",
+      );
+      g(repoDir, "add", ".");
+      g(repoDir, "commit", "-m", "init drop app");
+      g(repoDir, "checkout", "-b", "daedalus/release-v1.0");
+      g(repoDir, "checkout", "main");
+
+      const project = db
+        .insert(projects)
+        .values({
+          name: "DropApp",
+          localPath: repoDir,
+          profile: "personal",
+          geminiAllowed: false,
+          defaultBranch: "main",
+        })
+        .returning()
+        .get();
+      const now = new Date().toISOString();
+      db.insert(shapingState)
+        .values({
+          projectId: project.id,
+          activeMilestoneVersion: "v1.0",
+          activeMilestoneBranch: "daedalus/release-v1.0",
+          activeMilestoneFrozen: true,
+          activeMilestoneVerifyStartedAt: now,
+        })
+        .run();
+      db.insert(uatAppConfig)
+        .values({
+          projectId: project.id,
+          startCommand: `${process.execPath} server.mjs`,
+          appUrl: "http://127.0.0.1:3000",
+        })
+        .run();
+
+      const runRow = db
+        .insert(sectestRuns)
+        .values({
+          projectId: project.id,
+          releaseVersion: "v1.0",
+          headSha: "abc123",
+          status: "done",
+          budgets: { maxRequests: 20, maxSeconds: 60, maxBytes: 1024 * 1024 },
+        })
+        .returning()
+        .get();
+      const sfRow = db
+        .insert(sectestFindings)
+        .values({
+          runId: runRow.id,
+          projectId: project.id,
+          releaseVersion: "v1.0",
+          area: "auth-sessions",
+          severity: "high",
+          title: "Leak on /vuln",
+          detail: "Detail",
+          foundByProvider: "claude",
+          status: "confirmed",
+          proof: {
+            exchangeIds: [1],
+            requests: [{ method: "GET", path: "/vuln" }],
+            matcher: { status: 200, bodyRegex: "ADMIN_SECRET_LEAK" },
+          },
+          proofReplayable: true,
+          replayedAt: now,
+        })
+        .returning()
+        .get();
+      db.insert(securityTests)
+        .values({
+          projectId: project.id,
+          name: "Proof /vuln",
+          path: `proof:sectest:${sfRow.id}`,
+          sha256: "abc",
+          command: "",
+          kind: "proof",
+          proof: sfRow.proof,
+          sectestFindingId: sfRow.id,
+        })
+        .run();
+
+      const gateRunDrop = await startGateRun({ db, dataDir }, project.id);
+      await gateRunDrop.promise;
+      const dropGateRow = db.select().from(gateRuns).where(eq(gateRuns.id, gateRunDrop.runId)).get()!;
+      expect((dropGateRow.checks as GateRunChecks | null)?.securityTests?.status).toBe("fail");
+
+      // Now update /vuln to return a normal 403 -> gate check passes
+      g(repoDir, "checkout", "daedalus/release-v1.0");
+      writeFileSync(
+        join(repoDir, "server.mjs"),
+        [
+          'import http from "node:http";',
+          "const port = Number(process.env.PORT);",
+          'const host = process.env.HOST || "127.0.0.1";',
+          "const srv = http.createServer((req, res) => {",
+          '  if (req.url === "/vuln") {',
+          '    res.writeHead(403, { "content-type": "text/plain" });',
+          '    res.end("forbidden");',
+          "    return;",
+          "  }",
+          '  res.writeHead(200, { "content-type": "text/plain" });',
+          '  res.end("ok");',
+          "});",
+          "srv.listen(port, host);",
+        ].join("\n"),
+        "utf8",
+      );
+      g(repoDir, "add", "server.mjs");
+      g(repoDir, "commit", "-m", "return 403");
+      g(repoDir, "checkout", "main");
+
+      const gateRun403 = await startGateRun({ db, dataDir }, project.id);
+      await gateRun403.promise;
+      const passGateRow = db.select().from(gateRuns).where(eq(gateRuns.id, gateRun403.runId)).get()!;
+      expect((passGateRow.checks as GateRunChecks | null)?.securityTests?.status).toBe("pass");
+    }, 45_000);
+
+    it("finding 7: stored finding with no gate row appears after a gate run and after startup recovery", async () => {
+      const project = seedProjectWithVulnApp({ profile: "work", geminiAllowed: false });
+      db.update(shapingState)
+        .set({ activeMilestoneVerifyStartedAt: new Date().toISOString() })
+        .where(eq(shapingState.projectId, project.id))
+        .run();
+
+      const run1 = db
+        .insert(sectestRuns)
+        .values({
+          projectId: project.id,
+          releaseVersion: "v1.0",
+          headSha: "abc123",
+          status: "done",
+          budgets: { maxRequests: 20, maxSeconds: 60, maxBytes: 1024 * 1024 },
+        })
+        .returning()
+        .get();
+      const sf1 = db
+        .insert(sectestFindings)
+        .values({
+          runId: run1.id,
+          projectId: project.id,
+          releaseVersion: "v1.0",
+          area: "auth-sessions",
+          severity: "high",
+          title: "Missing gate row 1",
+          detail: "Detail 1",
+          foundByProvider: "claude",
+          status: "plausible",
+          proof: {
+            exchangeIds: [1],
+            requests: [{ method: "GET", path: "/vuln" }],
+            matcher: { status: 200, bodyRegex: "LEAK" },
+          },
+          proofReplayable: true,
+          replayedAt: new Date().toISOString(),
+        })
+        .returning()
+        .get();
+
+      const gateRun = await startGateRun({ db, dataDir }, project.id);
+      await gateRun.promise;
+
+      const gfAfterGate = db
+        .select()
+        .from(gateFindings)
+        .where(eq(gateFindings.sectestFindingId, sf1.id))
+        .get();
+      expect(gfAfterGate).toBeDefined();
+      expect(gfAfterGate?.title).toBe("Missing gate row 1");
+
+      // Second finding with no gate row -> appears after startup recovery
+      const sf2 = db
+        .insert(sectestFindings)
+        .values({
+          runId: run1.id,
+          projectId: project.id,
+          releaseVersion: "v1.0",
+          area: "secrets-exposure",
+          severity: "medium",
+          title: "Missing gate row 2",
+          detail: "Detail 2",
+          foundByProvider: "claude",
+          status: "plausible",
+          proof: {
+            exchangeIds: [2],
+            requests: [{ method: "GET", path: "/env" }],
+            matcher: { status: 200, bodyRegex: "SECRET" },
+          },
+          proofReplayable: true,
+          replayedAt: new Date().toISOString(),
+        })
+        .returning()
+        .get();
+
+      recoverSecurityTestRunsOnStartup(db, dataDir);
+
+      const gfAfterRecovery = db
+        .select()
+        .from(gateFindings)
+        .where(eq(gateFindings.sectestFindingId, sf2.id))
+        .get();
+      expect(gfAfterRecovery).toBeDefined();
+      expect(gfAfterRecovery?.title).toBe("Missing gate row 2");
+    }, 30_000);
+
+    it("finding 7: repeated sync leaves decided finding unchanged and preserves manual-retest note in detail", async () => {
+      const project = seedProjectWithVulnApp({ profile: "work", geminiAllowed: false });
+      const runRow = db
+        .insert(sectestRuns)
+        .values({
+          projectId: project.id,
+          releaseVersion: "v1.0",
+          headSha: "abc123",
+          status: "done",
+          budgets: { maxRequests: 20, maxSeconds: 60, maxBytes: 1024 * 1024 },
+        })
+        .returning()
+        .get();
+      const sf = db
+        .insert(sectestFindings)
+        .values({
+          runId: runRow.id,
+          projectId: project.id,
+          releaseVersion: "v1.0",
+          area: "auth-sessions",
+          severity: "critical",
+          title: "Cookie-gated leak",
+          detail: "Original detail",
+          foundByProvider: "claude",
+          status: "confirmed",
+          proof: {
+            exchangeIds: [1],
+            requests: [{ method: "GET", path: "/admin" }],
+            matcher: { status: 200, bodyRegex: "LEAK" },
+          },
+          proofReplayable: false,
+          replayedAt: new Date().toISOString(),
+        })
+        .returning()
+        .get();
+
+      syncSectestFindingsToGate(db, runRow.id);
+      const gf = db
+        .select()
+        .from(gateFindings)
+        .where(eq(gateFindings.sectestFindingId, sf.id))
+        .get()!;
+
+      const manualNote =
+        "Proof needs a login, can't be replayed automatically, and needs the owner's retest and written reason.";
+      db.update(gateFindings)
+        .set({
+          state: "resolved",
+          outcome: "accept",
+          reason: "Owner verified manually after fix.",
+          needsManualRetest: true,
+          detail: `${gf.detail}\n\n${manualNote}`,
+        })
+        .where(eq(gateFindings.id, gf.id))
+        .run();
+
+      syncSectestFindingsToGate(db, runRow.id);
+
+      const gfAfter = db
+        .select()
+        .from(gateFindings)
+        .where(eq(gateFindings.id, gf.id))
+        .get()!;
+      expect(gfAfter.state).toBe("resolved");
+      expect(gfAfter.outcome).toBe("accept");
+      expect(gfAfter.reason).toBe("Owner verified manually after fix.");
+      expect(gfAfter.needsManualRetest).toBe(true);
+      expect(gfAfter.detail).toContain(manualNote);
+    });
+
+    it("finding 7: sync that throws makes sectest run end error and gate securityTests check error", async () => {
+      const project = seedProjectWithVulnApp({ profile: "work", geminiAllowed: false });
+      db.update(shapingState)
+        .set({ activeMilestoneVerifyStartedAt: new Date().toISOString() })
+        .where(eq(shapingState.projectId, project.id))
+        .run();
+
+      const result = await runSecurityTest(
+        {
+          db,
+          dataDir,
+          sessions,
+          availableProviders: ["claude"],
+          areas: ["auth-sessions"],
+          startupTimeoutMs: 10_000,
+          killGraceMs: 200,
+          syncFindings: () => {
+            throw new Error("boom during sync");
+          },
+        },
+        project.id,
+        { maxRequests: 20, maxSeconds: 60, maxBytes: 1024 * 1024 },
+      );
+
+      expect(result.run.status).toBe("error");
+      expect(result.run.error).toContain("boom during sync");
+
+      const gateRun = await startGateRun(
+        {
+          db,
+          dataDir,
+          syncSectestFindings: () => {
+            throw new Error("gate sync boom");
+          },
+        },
+        project.id,
+      );
+      await gateRun.promise;
+      const gateRow = db.select().from(gateRuns).where(eq(gateRuns.id, gateRun.runId)).get()!;
+      expect((gateRow.checks as GateRunChecks | null)?.securityTests?.status).toBe("error");
+    }, 30_000);
+
+    it("finding 2 (r2): running sectest run is not synced and returns securityTests error until done", async () => {
+      const project = seedProjectWithVulnApp({ profile: "work", geminiAllowed: false });
+      const now = new Date().toISOString();
+      db.update(shapingState)
+        .set({ activeMilestoneVerifyStartedAt: now })
+        .where(eq(shapingState.projectId, project.id))
+        .run();
+
+      const runRow = db
+        .insert(sectestRuns)
+        .values({
+          projectId: project.id,
+          releaseVersion: "v1.0",
+          headSha: "abc123",
+          status: "running",
+          budgets: { maxRequests: 20, maxSeconds: 60, maxBytes: 1024 * 1024 },
+        })
+        .returning()
+        .get();
+      const sf = db
+        .insert(sectestFindings)
+        .values({
+          runId: runRow.id,
+          projectId: project.id,
+          releaseVersion: "v1.0",
+          area: "auth-sessions",
+          severity: "critical",
+          title: "Running critical finding",
+          detail: "Detail",
+          foundByProvider: "claude",
+          status: "reproduced",
+          proof: {
+            exchangeIds: [1],
+            requests: [{ method: "GET", path: "/vuln" }],
+            matcher: { status: 200, bodyRegex: "ADMIN_SECRET_LEAK" },
+          },
+          proofReplayable: true,
+          replayedAt: now,
+        })
+        .returning()
+        .get();
+
+      const gateRun1 = await startGateRun({ db, dataDir }, project.id);
+      await gateRun1.promise;
+
+      const gf1 = db
+        .select()
+        .from(gateFindings)
+        .where(eq(gateFindings.sectestFindingId, sf.id))
+        .get();
+      expect(gf1).toBeUndefined();
+
+      const gateRow1 = db.select().from(gateRuns).where(eq(gateRuns.id, gateRun1.runId)).get()!;
+      const checks1 = gateRow1.checks as GateRunChecks | null;
+      expect(checks1?.securityTests?.status).toBe("error");
+      expect(checks1?.securityTests?.detail).toBe(
+        "A security test is still running; run the gate again when it ends",
+      );
+
+      db.update(sectestRuns)
+        .set({ status: "done", endedAt: new Date().toISOString() })
+        .where(eq(sectestRuns.id, runRow.id))
+        .run();
+      db.update(sectestFindings)
+        .set({ status: "confirmed" })
+        .where(eq(sectestFindings.id, sf.id))
+        .run();
+
+      const gateRun2 = await startGateRun({ db, dataDir }, project.id);
+      await gateRun2.promise;
+
+      const gf2 = db
+        .select()
+        .from(gateFindings)
+        .where(eq(gateFindings.sectestFindingId, sf.id))
+        .get();
+      expect(gf2).toBeDefined();
+
+      await expect(
+        decideFinding(db, project.id, gf2!.id, {
+          outcome: "accept",
+          reason: "Trying to accept confirmed critical",
+        }),
+      ).rejects.toMatchObject({ status: 400 });
+    }, 30_000);
+
+    it("item 7: first worker times out -> second area still runs and its finding is retested", async () => {
+      const project = seedProjectWithVulnApp({ profile: "personal", geminiAllowed: true });
+      const origStart = sessions.start.bind(sessions);
+      const wrappedSessions = Object.create(sessions) as SessionManager;
+      wrappedSessions.start = async (...args) => {
+        const s = await origStart(...args);
+        const origPrompt = s.prompt.bind(s);
+        s.prompt = async (promptText: string) => {
+          if (promptText.startsWith("[Sectest worker:secrets-exposure]")) {
+            return origPrompt("sleep 30000");
+          }
+          return origPrompt(promptText);
+        };
+        return s;
+      };
+
+      const result = await runSecurityTest(
+        {
+          db,
+          dataDir,
+          sessions: wrappedSessions,
+          availableProviders: ["claude", "antigravity"],
+          areas: ["secrets-exposure", "auth-sessions"],
+          promptTimeoutMs: 8000,
+          startupTimeoutMs: 10_000,
+          killGraceMs: 200,
+        },
+        project.id,
+        { maxRequests: 50, maxSeconds: 60, maxBytes: 5 * 1024 * 1024 },
+      );
+
+      expect(result.run.status).toBe("done");
+      expect(result.run.error).toContain("secrets-exposure");
+      expect(result.findings).toHaveLength(1);
+      expect(result.findings[0]?.area).toBe("auth-sessions");
+      expect(result.findings[0]?.status).toBe("confirmed");
     }, 45_000);
   });
 });

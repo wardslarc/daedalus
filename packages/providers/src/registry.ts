@@ -20,13 +20,14 @@ export type ProviderEntry = {
   roles: Role[];
   allowedProfiles: Profile[];
   version: string;
+  enforcesPermissions?: boolean;
 };
 
 export class ProviderConfigError extends Error {
   override name = "ProviderConfigError";
 }
 
-const FIELDS = ["id", "kind", "command", "args", "roles", "allowedProfiles", "version"] as const;
+const FIELDS = ["id", "kind", "command", "args", "roles", "allowedProfiles", "version", "enforcesPermissions"] as const;
 const EXACT_SEMVER = /^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/;
 const BARE_PROGRAM = /^[A-Za-z0-9._-]+$/;
 const SAFE_ABS_PATH = /^\/[A-Za-z0-9._/-]+$/;
@@ -86,6 +87,10 @@ function parseEntry(raw: unknown, index: number): ProviderEntry {
   }
   if (family === "gemini" && profiles.includes("work")) fail(where, "Gemini providers can't be allowed on Work projects (company policy)");
 
+  if (e.enforcesPermissions !== undefined && typeof e.enforcesPermissions !== "boolean") {
+    fail(where, `"enforcesPermissions" must be a boolean`);
+  }
+
   return {
     id: e.id,
     kind: e.kind,
@@ -94,6 +99,7 @@ function parseEntry(raw: unknown, index: number): ProviderEntry {
     roles: roles as Role[],
     allowedProfiles: profiles as Profile[],
     version: e.version,
+    enforcesPermissions: e.enforcesPermissions ?? false,
   };
 }
 

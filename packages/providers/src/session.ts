@@ -35,6 +35,26 @@ export type PermissionPolicy = "ask-owner" | "read-only" | "tools-only";
 
 export type SessionMcpServer = acp.McpServer;
 
+const CLAUDE_SANDBOX_META = {
+  claudeCode: {
+    options: {
+      settingSources: [],
+      strictMcpConfig: true,
+      allowDangerouslySkipPermissions: false,
+      disallowedTools: [
+        "Bash",
+        "Write",
+        "Edit",
+        "NotebookEdit",
+        "WebFetch",
+        "WebSearch",
+        "Task",
+        "Agent",
+      ],
+    },
+  },
+} as const;
+
 type EventBody =
   | { type: "prompt"; text: string }
   | { type: "message"; text: string }
@@ -141,17 +161,25 @@ export class AgentSession {
   private stopping: Promise<void> | null = null;
   private acpSessionId = "";
   private connection: acp.ClientConnection | null = null;
+  private readonly allowedMcpTools: ReadonlySet<string>;
+  private allowedMcpServers: ReadonlySet<string> = new Set();
   readonly exited: Promise<void>;
 
   constructor(
     readonly project: SessionProject,
     readonly providerId: string,
     private readonly child: ChildProcess,
-    private readonly opts: Required<Pick<SessionManagerOptions, "permissionTimeoutMs" | "backlogLimit" | "killGraceMs">> & { permissionPolicy?: PermissionPolicy },
+    private readonly opts: Required<Pick<SessionManagerOptions, "permissionTimeoutMs" | "backlogLimit" | "killGraceMs">> & {
+      permissionPolicy?: PermissionPolicy;
+      allowedMcpTools?: readonly string[];
+    },
     private readonly onEnd: (s: AgentSession) => void,
   ) {
     this.sessionFolder = project.localPath;
     this.permissionPolicy = opts.permissionPolicy ?? "ask-owner";
+    this.allowedMcpTools = new Set(
+      (opts.allowedMcpTools ?? []).filter((t): t is string => typeof t === "string" && t.length > 0),
+    );
     this.exited = new Promise((resolve) => {
       let done = false;
       const finish = (code: number | null, signal: string | null) => {
@@ -177,6 +205,9 @@ export class AgentSession {
   /** Open the ACP connection: initialize, then session/new in the project folder. */
   async open(folder: string, timeoutMs: number, mcpServers: readonly acp.McpServer[] = []): Promise<void> {
     this.sessionFolder = folder;
+    this.allowedMcpServers = new Set(
+      mcpServers.map((s) => s.name).filter((n): n is string => typeof n === "string" && n.length > 0),
+    );
     const { stdin, stdout } = this.child;
     if (!stdin || !stdout) throw new SessionError("Agent process has no stdio", 502);
     const stream = acp.ndJsonStream(Writable.toWeb(stdin) as WritableStream<Uint8Array>, Readable.toWeb(stdout) as ReadableStream<Uint8Array>);
@@ -202,8 +233,39 @@ export class AgentSession {
             // Agents use their own tools (as in M0): no client file system or terminal.
             clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
           });
-          const session = await conn.agent.request(acp.methods.agent.session.new, { cwd: folder, mcpServers: [...mcpServers] });
+          const newSessionParams: acp.NewSessionRequest = {
+            cwd: folder,
+            mcpServers: [...mcpServers],
+            ...(this.permissionPolicy === "tools-only" || this.permissionPolicy === "read-only"
+              ? { _meta: CLAUDE_SANDBOX_META }
+              : {}),
+          };
+          const session = await conn.agent.request(acp.methods.agent.session.new, newSessionParams);
           this.acpSessionId = session.sessionId;
+          const hasDefaultMode =
+            Array.isArray(session.modes?.availableModes) &&
+            session.modes.availableModes.some((m) => m.id === "default");
+          if (
+            (this.permissionPolicy === "read-only" || this.permissionPolicy === "tools-only") &&
+            this.providerId !== "claude" &&
+            !hasDefaultMode
+          ) {
+            throw new SessionError(
+              `Provider "${this.providerId}" did not offer a "default" permission mode required for ${this.permissionPolicy} sessions.`,
+              502,
+            );
+          }
+          if (this.providerId === "claude" || hasDefaultMode) {
+            try {
+              await conn.agent.request(acp.methods.agent.session.setMode, {
+                sessionId: session.sessionId,
+                modeId: "default",
+              });
+            } catch (err) {
+              const message = err instanceof Error ? err.message : String(err);
+              throw new SessionError(`Failed to set default permission mode on ${this.providerId}: ${message}`, 502);
+            }
+          }
         })(),
         timeout,
         exited,
@@ -380,6 +442,31 @@ export class AgentSession {
     return false;
   }
 
+  private isAllowedMcpToolCall(toolCall: acp.RequestPermissionRequest["toolCall"]): boolean {
+    if (this.permissionPolicy !== "tools-only") return false;
+    if (this.allowedMcpServers.size === 0 || this.allowedMcpTools.size === 0) return false;
+
+    const meta = toolCall._meta;
+    if (!meta || typeof meta !== "object" || Array.isArray(meta)) return false;
+
+    const claudeCode = (meta as Record<string, unknown>).claudeCode;
+    if (!claudeCode || typeof claudeCode !== "object" || Array.isArray(claudeCode)) return false;
+
+    const toolName = (claudeCode as Record<string, unknown>).toolName;
+    const mcpServer = (claudeCode as Record<string, unknown>).mcpServer;
+    if (typeof toolName !== "string") return false;
+    if (!mcpServer || typeof mcpServer !== "object" || Array.isArray(mcpServer)) return false;
+
+    const serverName = (mcpServer as Record<string, unknown>).name;
+    if (typeof serverName !== "string" || serverName.length === 0) return false;
+    if (!this.allowedMcpServers.has(serverName)) return false;
+
+    const prefix = `mcp__${serverName}__`;
+    if (!toolName.startsWith(prefix)) return false;
+    const tool = toolName.slice(prefix.length);
+    return this.allowedMcpTools.has(tool);
+  }
+
   private async askOwner(params: acp.RequestPermissionRequest, signal: AbortSignal): Promise<acp.RequestPermissionResponse> {
     if (this.ended || this.stopping) return { outcome: { outcome: "cancelled" } };
     const requestId = `perm-${++this.permissionSeq}`;
@@ -394,7 +481,9 @@ export class AgentSession {
         options,
       });
 
-      const isAllowed = await this.isReadOnlyToolCallAllowed(params.toolCall);
+      const isAllowed =
+        (await this.isReadOnlyToolCallAllowed(params.toolCall)) ||
+        (this.permissionPolicy === "tools-only" && this.isAllowedMcpToolCall(params.toolCall));
 
       let outcome: acp.RequestPermissionOutcome;
       if (isAllowed) {
@@ -483,6 +572,19 @@ export class AgentSession {
       case "usage_update":
         this.emit({ type: "usage", used: u.used, size: u.size, ...(u.cost ? { cost: { amount: u.cost.amount, currency: u.cost.currency } } : {}) });
         break;
+      case "current_mode_update":
+        if (
+          (this.permissionPolicy === "read-only" || this.permissionPolicy === "tools-only") &&
+          u.currentModeId !== "default" &&
+          u.currentModeId !== "plan"
+        ) {
+          this.emit({
+            type: "error",
+            message: `Session mode changed to "${u.currentModeId}" under ${this.permissionPolicy} policy; stopping session.`,
+          });
+          void this.stop();
+        }
+        break;
       default:
         break;
     }
@@ -515,15 +617,29 @@ export class SessionManager {
   async start(
     project: SessionProject,
     providerId: string,
-    opts?: { permissionPolicy?: PermissionPolicy; mcpServers?: readonly acp.McpServer[] },
+    opts?: {
+      permissionPolicy?: PermissionPolicy;
+      mcpServers?: readonly acp.McpServer[];
+      allowedMcpTools?: readonly string[];
+    },
   ): Promise<AgentSession> {
     const provider = this.opts.providers.find((p) => p.id === providerId);
     if (!provider) throw new SessionError(`No provider "${providerId}" in providers.json.`, 404);
     if (provider.kind !== "acp") throw new SessionError(`"${providerId}" isn't an ACP agent.`, 400);
+    const permissionPolicy = opts?.permissionPolicy ?? "ask-owner";
     // The profile rules first: Work never gets Gemini, whatever the registry says (ADR 0008).
     assertProviderAllowed(project, providerId);
     if (!(provider.allowedProfiles as readonly string[]).includes(project.profile)) {
       throw new SessionError(`"${providerId}" isn't allowed on ${project.profile} projects (providers.json).`, 403);
+    }
+    if (
+      (permissionPolicy === "read-only" || permissionPolicy === "tools-only") &&
+      provider.enforcesPermissions !== true
+    ) {
+      throw new SessionError(
+        `Provider "${providerId}" isn't verified to ask for permission and cannot run ${permissionPolicy} sessions.`,
+        409,
+      );
     }
     let folder: string;
     try {
@@ -543,8 +659,9 @@ export class SessionManager {
         project,
         provider,
         folder,
-        opts?.permissionPolicy ?? "ask-owner",
+        permissionPolicy,
         opts?.mcpServers ?? [],
+        opts?.allowedMcpTools ?? [],
       );
     } finally {
       this.starting--;
@@ -604,6 +721,7 @@ export class SessionManager {
     folder: string,
     permissionPolicy: PermissionPolicy = "ask-owner",
     mcpServers: readonly acp.McpServer[] = [],
+    allowedMcpTools: readonly string[] = [],
   ): Promise<AgentSession> {
     const child = spawn(provider.command, provider.args, {
       cwd: folder,
@@ -614,9 +732,15 @@ export class SessionManager {
       stdio: ["pipe", "pipe", "pipe"],
     });
     if (child.pid) trackGroup(child.pid);
-    const session = new AgentSession(project, provider.id, child, { ...this.opts, permissionPolicy }, (s) => {
-      if (this.sessions.delete(s.id)) this.changed();
-    });
+    const session = new AgentSession(
+      project,
+      provider.id,
+      child,
+      { ...this.opts, permissionPolicy, allowedMcpTools },
+      (s) => {
+        if (this.sessions.delete(s.id)) this.changed();
+      },
+    );
     // Before the session does any I/O, so start-up output and failures are logged too.
     if (this.opts.runLogDir) attachRunLog(session, this.opts.runLogDir);
     try {

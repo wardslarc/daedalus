@@ -34,6 +34,13 @@
 - **Amended 2026-11-24:** acknowledgements of every review gate are bound to the task head SHA *and* a hash of
     the gate's items at the time (for cross-review: the review id and its findings/triage), and are invalid when
     either is unknown or differs — a re-run review or new findings need a new acknowledgement.
+- **Amended 2026-12-16:** denying permission requests works only if the agent sends them. claude-agent-acp 0.109.0 starts in
+    `auto` mode and sent none: real Claude wrote files in a `read-only` session. Daedalus now sets the session mode to `default`
+    before the first prompt (a failure fails the start), ends a `read-only` or `tools-only` session that leaves
+    `default`/`plan`, and starts both without the owner's or the repo's Claude settings. Antigravity 1.5.31 wrote files without
+    asking even in its `default` mode, so a mode isn't proof: `providers.json` has `enforcesPermissions` (off unless set, turned
+    on only after a real test of the pinned version), and `SessionManager` refuses these sessions for any other provider. Until
+    Antigravity passes that test, the reviewer is a second Claude session, which costs the second model's opinion.
 - **Consequences:** A reviewer that ignores its sandbox can't change the approved code unnoticed, and the
   owner sees it was blocked. A prompt-injected reviewer can still under-report; the automatic gates (secrets,
   tests, dependencies, checks) don't depend on it, and T6.3's security checks add more. Reviews cost two

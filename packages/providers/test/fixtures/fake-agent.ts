@@ -34,13 +34,25 @@ const startupNoise = process.env.FAKE_AGENT_STARTUP_NOISE === "1";
 if (startupNoise) {
   process.stderr.write("fake-agent startup noise\n");
 }
+if (process.env.FAKE_AGENT_PID_FILE) {
+  writeFileSync(process.env.FAKE_AGENT_PID_FILE, String(process.pid), "utf8");
+}
 
 let cancel: (() => void) | null = null;
 let sessionMcpServers: acp.McpServer[] = [];
+let sessionNewMeta: unknown = null;
+let currentModeId = "auto";
+const AVAILABLE_MODES: acp.SessionMode[] = [
+  { id: "default", name: "Default" },
+  { id: "acceptEdits", name: "Accept Edits" },
+  { id: "plan", name: "Plan" },
+  { id: "auto", name: "Auto" },
+];
 
 async function callStdioMcpServer(
   srv: Extract<acp.McpServer, { command: string }>,
   calls: Array<{ name: string; arguments: Record<string, unknown> }>,
+  permissionCtx?: { client: acp.AgentContext; sessionId: string },
 ): Promise<Array<{ id: number; result?: unknown; error?: unknown }>> {
   const envObj: NodeJS.ProcessEnv = { ...process.env };
   for (const entry of srv.env ?? []) {
@@ -104,6 +116,32 @@ async function callStdioMcpServer(
     });
     let nextId = 2;
     for (const c of calls) {
+      if (permissionCtx && currentModeId !== "auto") {
+        const permRes = (await permissionCtx.client.request(acp.methods.client.session.requestPermission, {
+          sessionId: permissionCtx.sessionId,
+          toolCall: {
+            toolCallId: `mcp-${c.name}-${nextId}`,
+            title: `MCP ${c.name}`,
+            kind: "other",
+            status: "pending",
+            _meta: {
+              claudeCode: {
+                toolName: `mcp__${srv.name}__${c.name}`,
+                mcpServer: { name: srv.name, source: "stdio" },
+              },
+            },
+          },
+          options: [
+            { optionId: "allow", name: "Allow once", kind: "allow_once" },
+            { optionId: "deny", name: "Deny", kind: "reject_once" },
+          ],
+        })) as acp.RequestPermissionResponse;
+        const allowed = permRes.outcome.outcome === "selected" && permRes.outcome.optionId === "allow";
+        if (!allowed) {
+          out.push({ id: nextId++, error: { code: -32001, message: "Permission denied" } });
+          continue;
+        }
+      }
       const res = await rpc(nextId++, "tools/call", { name: c.name, arguments: c.arguments });
       out.push(res);
     }
@@ -129,6 +167,8 @@ const app = acp
   }))
   .onRequest(acp.methods.agent.session.new, async ({ params, client }) => {
     sessionMcpServers = Array.isArray(params.mcpServers) ? params.mcpServers : [];
+    sessionNewMeta = (params as { _meta?: unknown })._meta ?? null;
+    currentModeId = "auto";
     const sessionId = "fake-session";
     if (startupNoise) {
       await client.notify(acp.methods.client.session.update, {
@@ -136,12 +176,35 @@ const app = acp
         update: { sessionUpdate: "usage_update", used: 1200, size: 200000 },
       });
     }
-    return { sessionId };
+    if (process.env.FAKE_AGENT_NO_MODES === "1") {
+      return { sessionId };
+    }
+    return {
+      sessionId,
+      modes: {
+        currentModeId,
+        availableModes: AVAILABLE_MODES,
+      },
+    };
+  })
+  .onRequest(acp.methods.agent.session.setMode, async ({ params }) => {
+    const behavior = process.env.FAKE_AGENT_SET_MODE_BEHAVIOR;
+    if (behavior === "reject") {
+      throw new Error("set_mode rejected");
+    }
+    if (behavior === "hang") {
+      return await new Promise<acp.SetSessionModeResponse>(() => {});
+    }
+    currentModeId = params.modeId;
+    return {};
   })
   .onNotification(acp.methods.agent.session.cancel, () => {
     cancel?.();
   })
   .onRequest(acp.methods.agent.session.prompt, async ({ params, client }) => {
+    if (process.env.FAKE_AGENT_PROMPT_MARKER) {
+      writeFileSync(process.env.FAKE_AGENT_PROMPT_MARKER, "prompted", "utf8");
+    }
     const first = params.prompt[0];
     const input = first && first.type === "text" ? first.text : "";
     const [cmd = "", ...rest] = input.split(" ");
@@ -159,6 +222,56 @@ const app = acp
       case "mcp-servers":
         await say(client, sid, JSON.stringify(sessionMcpServers));
         break;
+      case "session-new-meta":
+        await say(client, sid, JSON.stringify(sessionNewMeta));
+        break;
+      case "current-mode":
+        await say(client, sid, currentModeId);
+        break;
+      case "switch-mode": {
+        const nextMode = arg || "auto";
+        currentModeId = nextMode;
+        await client.notify(acp.methods.client.session.update, {
+          sessionId: sid,
+          update: { sessionUpdate: "current_mode_update", currentModeId: nextMode },
+        });
+        await new Promise((r) => setTimeout(r, 150));
+        await say(client, sid, `mode:${currentModeId}`);
+        break;
+      }
+      case "permission-mcp": {
+        if (currentModeId === "auto") {
+          await say(client, sid, "allowed");
+          break;
+        }
+        const spec = JSON.parse(arg) as {
+          title?: string;
+          kind?: acp.ToolKind;
+          _meta?: Record<string, unknown> | null;
+        };
+        const res = (await client.request(acp.methods.client.session.requestPermission, {
+          sessionId: sid,
+          toolCall: {
+            toolCallId: "tool-mcp-1",
+            title: spec.title ?? "MCP tool",
+            kind: spec.kind ?? "other",
+            status: "pending",
+            ...(spec._meta !== undefined ? { _meta: spec._meta } : {}),
+          },
+          options: [
+            { optionId: "allow", name: "Allow once", kind: "allow_once" },
+            { optionId: "deny", name: "Deny", kind: "reject_once" },
+          ],
+        })) as acp.RequestPermissionResponse;
+        const outcome =
+          res.outcome.outcome === "cancelled"
+            ? "cancelled"
+            : res.outcome.optionId === "allow"
+              ? "allowed"
+              : "denied";
+        await say(client, sid, outcome);
+        break;
+      }
       case "env":
         await say(client, sid, process.env[arg] ?? "(unset)");
         break;
@@ -176,6 +289,10 @@ const app = acp
         break;
       }
       case "permission": {
+        if (currentModeId === "auto") {
+          await say(client, sid, "allowed");
+          break;
+        }
         const res = (await client.request(acp.methods.client.session.requestPermission, {
           sessionId: sid,
           toolCall: { toolCallId: "tool-1", title: "Write a file", kind: "edit", status: "pending" },
@@ -189,6 +306,10 @@ const app = acp
         break;
       }
       case "permission-kind": {
+        if (currentModeId === "auto") {
+          await say(client, sid, "allowed");
+          break;
+        }
         const [kindStr, locPath] = arg.split(" ");
         const kind = kindStr === "none" ? undefined : (kindStr || "edit");
         const locations = locPath && locPath !== "none" ? [{ path: locPath }] : undefined;
@@ -314,52 +435,58 @@ const app = acp
           );
 
           if (stdioMcp && area === "auth-sessions") {
-            const reqCalls = await callStdioMcpServer(stdioMcp, [
-              { name: "http_request", arguments: { method: "GET", path: "/vuln" } },
-            ]);
+            const reqCalls = await callStdioMcpServer(
+              stdioMcp,
+              [{ name: "http_request", arguments: { method: "GET", path: "/vuln" } }],
+              { client, sessionId: sid },
+            );
             const firstText =
               (reqCalls[0]?.result as { content?: Array<{ text?: string }> } | undefined)?.content?.[0]?.text ?? "{}";
             const firstParsed = JSON.parse(firstText) as { exchangeId?: number };
             const exId = firstParsed.exchangeId;
             if (typeof exId === "number") {
-              const recordCalls = await callStdioMcpServer(stdioMcp, [
-                // 1. Valid reproducing proof -> stored as reproduced
-                {
-                  name: "record_finding",
-                  arguments: {
-                    area: "auth-sessions",
-                    severity: "high",
-                    title: "Unauthenticated admin leak on /vuln",
-                    detail: "GET /vuln returns admin secret without session cookie.",
-                    exchangeIds: [exId],
-                    matcher: { status: 200, bodyRegex: "ADMIN_SECRET_LEAK" },
+              const recordCalls = await callStdioMcpServer(
+                stdioMcp,
+                [
+                  // 1. Valid reproducing proof -> stored as reproduced
+                  {
+                    name: "record_finding",
+                    arguments: {
+                      area: "auth-sessions",
+                      severity: "high",
+                      title: "Unauthenticated admin leak on /vuln",
+                      detail: "GET /vuln returns admin secret without session cookie.",
+                      exchangeIds: [exId],
+                      matcher: { status: 200, bodyRegex: "ADMIN_SECRET_LEAK" },
+                    },
                   },
-                },
-                // 2. Non-reproducing proof -> refused (not stored)
-                {
-                  name: "record_finding",
-                  arguments: {
-                    area: "auth-sessions",
-                    severity: "medium",
-                    title: "Bogus non-reproducing claim",
-                    detail: "Claimed leak that does not match fresh replay.",
-                    exchangeIds: [exId],
-                    matcher: { status: 200, bodyRegex: "DOES_NOT_EXIST_999" },
+                  // 2. Non-reproducing proof -> refused (not stored)
+                  {
+                    name: "record_finding",
+                    arguments: {
+                      area: "auth-sessions",
+                      severity: "medium",
+                      title: "Bogus non-reproducing claim",
+                      detail: "Claimed leak that does not match fresh replay.",
+                      exchangeIds: [exId],
+                      matcher: { status: 200, bodyRegex: "DOES_NOT_EXIST_999" },
+                    },
                   },
-                },
-                // 3. No proof (empty exchangeIds) -> refused (not stored)
-                {
-                  name: "record_finding",
-                  arguments: {
-                    area: "auth-sessions",
-                    severity: "low",
-                    title: "Claim without proof",
-                    detail: "No exchange IDs provided.",
-                    exchangeIds: [],
-                    matcher: { status: 200, bodyRegex: "ADMIN_SECRET_LEAK" },
+                  // 3. No proof (empty exchangeIds) -> refused (not stored)
+                  {
+                    name: "record_finding",
+                    arguments: {
+                      area: "auth-sessions",
+                      severity: "low",
+                      title: "Claim without proof",
+                      detail: "No exchange IDs provided.",
+                      exchangeIds: [],
+                      matcher: { status: 200, bodyRegex: "ADMIN_SECRET_LEAK" },
+                    },
                   },
-                },
-              ]);
+                ],
+                { client, sessionId: sid },
+              );
               summaryParts.push(`recorded=${recordCalls.length}`);
             }
           }
@@ -386,12 +513,16 @@ const app = acp
                 };
                 const firstReq = proof.requests?.[0];
                 if (firstReq?.method && firstReq?.path) {
-                  await callStdioMcpServer(stdioMcp, [
-                    {
-                      name: "http_request",
-                      arguments: { method: firstReq.method, path: firstReq.path },
-                    },
-                  ]);
+                  await callStdioMcpServer(
+                    stdioMcp,
+                    [
+                      {
+                        name: "http_request",
+                        arguments: { method: firstReq.method, path: firstReq.path },
+                      },
+                    ],
+                    { client, sessionId: sid },
+                  );
                 }
               } catch {
                 // ignore malformed proof in fixture

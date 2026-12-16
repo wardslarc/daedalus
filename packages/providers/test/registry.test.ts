@@ -27,10 +27,20 @@ const file = (entries: unknown[]) => ({ providers: entries });
 const bad = (patch: Record<string, unknown>, base: Record<string, unknown> = claude) => () => parseProviders(file([{ ...base, ...patch }]));
 
 describe("parseProviders", () => {
-  it("accepts a valid file", () => {
+  it("accepts a valid file and defaults enforcesPermissions to false when missing", () => {
     const list = parseProviders(file([claude, agy]));
     expect(list.map((p) => p.id)).toEqual(["claude", "antigravity"]);
-    expect(list[1]).toMatchObject({ kind: "acp", command: "agy", args: ["acp", "--sandbox"] });
+    expect(list[0]?.enforcesPermissions).toBe(false);
+    expect(list[1]).toMatchObject({ kind: "acp", command: "agy", args: ["acp", "--sandbox"], enforcesPermissions: false });
+
+    const withTrue = parseProviders(file([{ ...claude, enforcesPermissions: true }]));
+    expect(withTrue[0]?.enforcesPermissions).toBe(true);
+  });
+
+  it("rejects non-boolean enforcesPermissions", () => {
+    for (const v of ["true", 1, null, {}]) {
+      expect(bad({ enforcesPermissions: v }), String(v)).toThrow(/enforcesPermissions/);
+    }
   });
 
   it("rejects bad shapes, naming the entry and field", () => {
@@ -73,9 +83,11 @@ describe("parseProviders", () => {
 });
 
 describe("the repo's providers.json", () => {
-  it("is valid", () => {
+  it("is valid and has claude enforcesPermissions true and antigravity false", () => {
     const list = loadProviders(repoProvidersFile());
     expect(list.map((p) => p.id).sort()).toEqual(["antigravity", "claude"]);
+    expect(list.find((p) => p.id === "claude")?.enforcesPermissions).toBe(true);
+    expect(list.find((p) => p.id === "antigravity")?.enforcesPermissions).toBe(false);
   });
 
   it("fails closed on a broken file", () => {

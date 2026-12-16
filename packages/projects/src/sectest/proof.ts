@@ -4,6 +4,7 @@
  * and checks the matcher on the final response.
  */
 import http from "node:http";
+import { Worker } from "node:worker_threads";
 import type { SectestProofMatcher, SectestProofRequest } from "@daedalus/db";
 import type { execGit } from "@daedalus/git";
 import {
@@ -21,10 +22,86 @@ import {
 
 export const SECTEST_PROOF_MAX_REQUESTS = 10;
 export const SECTEST_PROOF_MAX_REGEX_LEN = 256;
+export const SECTEST_REGEX_TIMEOUT_MS = 1000;
 
 const HEADER_NAME_RE = /^[A-Za-z0-9-]+$/;
 // Reject obvious nested-quantifier ReDoS patterns like (a+)+, (.*)*, (\w+){2,}
 const NESTED_QUANTIFIER_RE = /\([^)]*[+*][^)]*\)\s*(?:[+*]|\{\d+,)/;
+
+const REGEX_WORKER_SOURCE = `
+const { parentPort, workerData } = require("node:worker_threads");
+try {
+  const re = new RegExp(workerData.pattern);
+  const matched = re.test(workerData.input);
+  parentPort.postMessage({ ok: true, matched });
+} catch (err) {
+  parentPort.postMessage({
+    ok: false,
+    error: err && err.message ? String(err.message) : String(err),
+  });
+}
+`;
+
+function testRegexInWorker(
+  pattern: string,
+  input: string,
+  timeoutMs: number = SECTEST_REGEX_TIMEOUT_MS,
+): Promise<{ ok: true; matched: boolean } | { ok: false; reason: string }> {
+  return new Promise((resolve) => {
+    let settled = false;
+    let worker: Worker;
+    try {
+      worker = new Worker(REGEX_WORKER_SOURCE, {
+        eval: true,
+        workerData: { pattern, input },
+      });
+    } catch (err) {
+      resolve({
+        ok: false,
+        reason: err instanceof Error ? err.message : String(err),
+      });
+      return;
+    }
+
+    const finish = (res: { ok: true; matched: boolean } | { ok: false; reason: string }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      worker.terminate().catch(() => undefined);
+      resolve(res);
+    };
+
+    const timer = setTimeout(() => {
+      finish({
+        ok: false,
+        reason: `Proof regex evaluation timed out after ${timeoutMs}ms`,
+      });
+    }, timeoutMs);
+    timer.unref?.();
+
+    worker.on("message", (msg: unknown) => {
+      if (msg && typeof msg === "object" && (msg as { ok?: unknown }).ok === true) {
+        finish({ ok: true, matched: Boolean((msg as { matched?: unknown }).matched) });
+      } else {
+        const errMsg =
+          msg && typeof msg === "object" && typeof (msg as { error?: unknown }).error === "string"
+            ? (msg as { error: string }).error
+            : "Proof regex worker failed";
+        finish({ ok: false, reason: errMsg });
+      }
+    });
+
+    worker.on("error", (err) => {
+      finish({ ok: false, reason: err.message || "Proof regex worker error" });
+    });
+
+    worker.on("exit", (code) => {
+      if (!settled) {
+        finish({ ok: false, reason: `Proof regex worker exited with code ${code}` });
+      }
+    });
+  });
+}
 
 export type ProofValidationResult<T> = { ok: true; value: T } | { ok: false; error: string };
 
@@ -104,20 +181,23 @@ export function validateProofMatcher(raw: unknown): ProofValidationResult<Sectes
   };
 }
 
-export function matchProofResponse(
+export async function matchProofResponse(
   response: {
     status: number;
     headers: Record<string, string | string[] | undefined>;
     body: string;
   },
   matcher: SectestProofMatcher,
-): { matched: boolean; reason?: string } {
+  options?: { regexTimeoutMs?: number },
+): Promise<{ matched: boolean; errored?: boolean; reason?: string }> {
   if (response.status !== matcher.status) {
     return {
       matched: false,
       reason: `Expected status ${matcher.status}, got ${response.status}`,
     };
   }
+
+  const regexTimeoutMs = options?.regexTimeoutMs ?? SECTEST_REGEX_TIMEOUT_MS;
 
   if (matcher.headerName && matcher.headerRegex) {
     const targetName = matcher.headerName.toLowerCase();
@@ -134,8 +214,15 @@ export function matchProofResponse(
         reason: `Expected header '${matcher.headerName}' was missing`,
       };
     }
-    const re = new RegExp(matcher.headerRegex);
-    if (!re.test(headerVal)) {
+    const headerCheck = await testRegexInWorker(matcher.headerRegex, headerVal, regexTimeoutMs);
+    if (!headerCheck.ok) {
+      return {
+        matched: false,
+        errored: true,
+        reason: headerCheck.reason,
+      };
+    }
+    if (!headerCheck.matched) {
       return {
         matched: false,
         reason: `Header '${matcher.headerName}' did not match /${matcher.headerRegex}/`,
@@ -144,8 +231,15 @@ export function matchProofResponse(
   }
 
   if (matcher.bodyRegex) {
-    const re = new RegExp(matcher.bodyRegex);
-    if (!re.test(response.body)) {
+    const bodyCheck = await testRegexInWorker(matcher.bodyRegex, response.body, regexTimeoutMs);
+    if (!bodyCheck.ok) {
+      return {
+        matched: false,
+        errored: true,
+        reason: bodyCheck.reason,
+      };
+    }
+    if (!bodyCheck.matched) {
       return {
         matched: false,
         reason: `Response body did not match /${matcher.bodyRegex}/`,
@@ -220,6 +314,7 @@ export type ReplayProofOptions = {
   dataDir: string;
   projectId: number;
   runId: number;
+  ownerKey?: string;
   repoPath: string;
   headSha: string;
   startCommand: string;
@@ -233,11 +328,13 @@ export type ReplayProofOptions = {
   portProbe?: InstancePortProbe;
   urlProbe?: InstanceUrlProbe;
   processRunner?: InstanceProcessRunner;
+  shouldAbort?: () => boolean;
 };
 
 export type ReplayProofResult = {
   reproduced: boolean;
   errored?: boolean;
+  aborted?: boolean;
   lastStatus?: number;
   reason?: string;
 };
@@ -256,25 +353,44 @@ export async function replayProofAgainstFreshInstance(
     };
   }
 
+  if (opts.shouldAbort?.()) {
+    return { reproduced: false, aborted: true, reason: "Proof replay stopped" };
+  }
+
   const suffix = `proof-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  const instance = await startInstance({
-    dataDir: opts.dataDir,
-    projectId: opts.projectId,
-    runId: `${opts.runId}-${suffix}`,
-    repoPath: opts.repoPath,
-    headSha: opts.headSha,
-    startCommand: opts.startCommand,
-    startupTimeoutMs: opts.startupTimeoutMs,
-    killGraceMs: opts.killGraceMs,
-    execGit: opts.execGit,
-    portPicker: opts.portPicker,
-    portProbe: opts.portProbe,
-    urlProbe: opts.urlProbe,
-    processRunner: opts.processRunner,
-  });
+  let instance: Awaited<ReturnType<typeof startInstance>>;
+  try {
+    instance = await startInstance({
+      dataDir: opts.dataDir,
+      projectId: opts.projectId,
+      runId: `${opts.runId}-${suffix}`,
+      ...(opts.ownerKey !== undefined ? { ownerKey: opts.ownerKey } : {}),
+      repoPath: opts.repoPath,
+      headSha: opts.headSha,
+      startCommand: opts.startCommand,
+      startupTimeoutMs: opts.startupTimeoutMs,
+      killGraceMs: opts.killGraceMs,
+      execGit: opts.execGit,
+      portPicker: opts.portPicker,
+      portProbe: opts.portProbe,
+      urlProbe: opts.urlProbe,
+      processRunner: opts.processRunner,
+      shouldAbort: opts.shouldAbort,
+    });
+  } catch (err) {
+    if (opts.shouldAbort?.()) {
+      return { reproduced: false, aborted: true, reason: "Proof replay stopped" };
+    }
+    return {
+      reproduced: false,
+      errored: true,
+      reason: err instanceof Error ? err.message : String(err),
+    };
+  }
 
   let proxy: Awaited<ReturnType<typeof startScopedProxy>> | null = null;
   try {
+    const refusedReasons: string[] = [];
     proxy = await startScopedProxy({
       targetPort: instance.port,
       budgets: {
@@ -283,8 +399,10 @@ export async function replayProofAgainstFreshInstance(
         maxBytes: 20 * 1024 * 1024,
       },
       requestTimeoutMs: opts.requestTimeoutMs ?? SECTEST_DEFAULT_REQUEST_TIMEOUT_MS,
-      onExchange: () => {
-        // Proof replay is internal verification; does not pollute run exchanges.
+      onExchange: (exchange) => {
+        if (exchange.refusedReason !== null) {
+          refusedReasons.push(exchange.refusedReason);
+        }
       },
     });
 
@@ -295,24 +413,62 @@ export async function replayProofAgainstFreshInstance(
     } | null = null;
 
     for (const reqSpec of opts.requests) {
+      if (opts.shouldAbort?.()) {
+        return { reproduced: false, aborted: true, reason: "Proof replay stopped" };
+      }
       lastResponse = await sendReplayRequest(
         proxy.port,
         reqSpec,
         opts.requestTimeoutMs ?? SECTEST_DEFAULT_REQUEST_TIMEOUT_MS,
       );
+      if (refusedReasons.length > 0) {
+        return {
+          reproduced: false,
+          errored: true,
+          lastStatus: lastResponse.status,
+          reason: `Proof replay proxy/upstream error: ${refusedReasons[0]}`,
+        };
+      }
+    }
+
+    if (opts.shouldAbort?.()) {
+      return { reproduced: false, aborted: true, reason: "Proof replay stopped" };
+    }
+
+    if (refusedReasons.length > 0) {
+      return {
+        reproduced: false,
+        errored: true,
+        ...(lastResponse ? { lastStatus: lastResponse.status } : {}),
+        reason: `Proof replay proxy/upstream error: ${refusedReasons[0]}`,
+      };
     }
 
     if (!lastResponse) {
       return { reproduced: false, errored: true, reason: "No response received during proof replay" };
     }
 
-    const match = matchProofResponse(lastResponse, opts.matcher);
+    const match = await matchProofResponse(lastResponse, opts.matcher);
+    if (opts.shouldAbort?.()) {
+      return { reproduced: false, aborted: true, reason: "Proof replay stopped" };
+    }
+    if (match.errored) {
+      return {
+        reproduced: false,
+        errored: true,
+        lastStatus: lastResponse.status,
+        ...(match.reason ? { reason: match.reason } : {}),
+      };
+    }
     return {
       reproduced: match.matched,
       lastStatus: lastResponse.status,
       ...(match.reason ? { reason: match.reason } : {}),
     };
   } catch (err) {
+    if (opts.shouldAbort?.()) {
+      return { reproduced: false, aborted: true, reason: "Proof replay stopped" };
+    }
     return {
       reproduced: false,
       errored: true,

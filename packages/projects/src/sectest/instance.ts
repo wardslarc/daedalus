@@ -43,6 +43,7 @@ export type StartInstanceOptions = {
   dataDir: string;
   projectId: number;
   runId: number | string;
+  ownerKey?: string;
   repoPath: string;
   headSha: string;
   startCommand: string;
@@ -210,6 +211,27 @@ export async function removeInstanceWorktree(
   }
 }
 
+export type TrackedInstanceInfo = {
+  projectId: number;
+  runId: number | string;
+  ownerKey?: string;
+};
+
+type TrackedInstanceEntry = TrackedInstanceInfo & {
+  stop: () => Promise<void>;
+};
+
+const liveInstances = new Map<symbol, TrackedInstanceEntry>();
+
+export async function stopTrackedInstances(
+  predicate?: (inst: TrackedInstanceInfo) => boolean,
+): Promise<void> {
+  const entries = [...liveInstances.values()].filter((inst) =>
+    predicate ? predicate(inst) : true,
+  );
+  await Promise.all(entries.map((inst) => inst.stop().catch(() => undefined)));
+}
+
 export async function startInstance(
   opts: StartInstanceOptions,
 ): Promise<SectestInstanceHandle> {
@@ -224,49 +246,75 @@ export async function startInstance(
   const runDir = join(opts.dataDir, "sectest", String(opts.projectId), String(opts.runId));
   const worktreeDir = join(runDir, "worktree");
 
-  const port = await portPicker();
-  if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    throw new InstanceError(`Invalid port picked: ${port}`, 500);
-  }
-
-  const alreadyAnswering = await portProbe(port);
-  if (alreadyAnswering) {
-    throw new InstanceError(
-      `Port ${port} already answers before launch; refusing to start security test instance.`,
-      409,
-    );
-  }
-
-  if (opts.shouldAbort?.()) {
-    throw new InstanceError("Security test run stopped during startup", 400);
-  }
+  const trackingId = Symbol("sectest-instance");
+  let internalAborted = false;
+  const isAborted = () => internalAborted || Boolean(opts.shouldAbort?.());
 
   let worktreeCreated = false;
   let proc: { pid: number; kill: (graceMs?: number) => Promise<void> } | null = null;
+  let cleanupPromise: Promise<void> | null = null;
+  let resolveFinished!: () => void;
+  const finished = new Promise<void>((resolve) => {
+    resolveFinished = resolve;
+  });
 
-  const cleanup = async () => {
-    if (proc) {
-      try {
-        await proc.kill(killGraceMs);
-      } catch {
-        // ignore
-      }
-      proc = null;
+  const cleanup = (): Promise<void> => {
+    if (!cleanupPromise) {
+      cleanupPromise = (async () => {
+        if (proc) {
+          try {
+            await proc.kill(killGraceMs);
+          } catch {
+            // ignore
+          }
+          proc = null;
+        }
+        if (worktreeCreated || existsSync(runDir)) {
+          await removeInstanceWorktree(opts.repoPath, worktreeDir, runDir, gitCmd);
+          worktreeCreated = false;
+        }
+      })();
     }
-    if (worktreeCreated || existsSync(runDir)) {
-      await removeInstanceWorktree(opts.repoPath, worktreeDir, runDir, gitCmd);
-      worktreeCreated = false;
-    }
+    return cleanupPromise;
   };
 
+  liveInstances.set(trackingId, {
+    projectId: opts.projectId,
+    runId: opts.runId,
+    ...(opts.ownerKey !== undefined ? { ownerKey: opts.ownerKey } : {}),
+    stop: async () => {
+      internalAborted = true;
+      await finished;
+      await cleanup();
+      liveInstances.delete(trackingId);
+    },
+  });
+
   try {
+    const port = await portPicker();
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new InstanceError(`Invalid port picked: ${port}`, 500);
+    }
+
+    const alreadyAnswering = await portProbe(port);
+    if (alreadyAnswering) {
+      throw new InstanceError(
+        `Port ${port} already answers before launch; refusing to start security test instance.`,
+        409,
+      );
+    }
+
+    if (isAborted()) {
+      throw new InstanceError("Security test run stopped during startup", 400);
+    }
+
     mkdirSync(runDir, { recursive: true });
     await gitCmd(["worktree", "add", "--detach", "--", worktreeDir, opts.headSha], {
       cwd: opts.repoPath,
     });
     worktreeCreated = true;
 
-    if (opts.shouldAbort?.()) {
+    if (isAborted()) {
       throw new InstanceError("Security test run stopped during startup", 400);
     }
 
@@ -281,13 +329,13 @@ export async function startInstance(
       env: cleanEnv,
     });
 
-    if (opts.shouldAbort?.()) {
+    if (isAborted()) {
       throw new InstanceError("Security test run stopped during startup", 400);
     }
 
     const appUrl = `http://127.0.0.1:${port}/`;
-    const answered = await urlProbe(appUrl, startupTimeoutMs, opts.shouldAbort);
-    if (opts.shouldAbort?.()) {
+    const answered = await urlProbe(appUrl, startupTimeoutMs, isAborted);
+    if (isAborted()) {
       throw new InstanceError("Security test run stopped during startup", 400);
     }
     if (!answered) {
@@ -307,16 +355,21 @@ export async function startInstance(
       stop: async () => {
         if (stopped) return;
         stopped = true;
+        internalAborted = true;
         await cleanup();
+        liveInstances.delete(trackingId);
       },
     };
   } catch (err) {
     await cleanup();
+    liveInstances.delete(trackingId);
     if (err instanceof InstanceError) throw err;
     throw new InstanceError(
       err instanceof Error ? err.message : String(err),
       500,
     );
+  } finally {
+    resolveFinished();
   }
 }
 

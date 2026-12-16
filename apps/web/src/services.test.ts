@@ -947,5 +947,47 @@ describe("services: kickoff prompt with startup noise", () => {
     await new Promise((r) => setTimeout(r, 50));
     expect(session.backlog().filter((e) => e.type === "prompt")).toHaveLength(1);
   });
+
+  it("security test preview lists only claude when antigravity has enforcesPermissions false", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "svc-sectest-prev-"));
+    createdDirs.push(dir);
+    const provPath = join(dir, "providers.json");
+    const entry = (id: string, allowedProfiles: string[], enforcesPermissions: boolean) => ({
+      id,
+      kind: "acp",
+      command: process.execPath,
+      args: [tsxCli, fakeAgent],
+      roles: ["lead", "coder", "reviewer", "reader"],
+      allowedProfiles,
+      version: process.versions.node,
+      enforcesPermissions,
+    });
+    writeFileSync(
+      provPath,
+      JSON.stringify({
+        providers: [
+          entry("claude", ["work", "client", "personal"], true),
+          entry("antigravity", ["client", "personal"], false),
+        ],
+      }),
+      "utf8",
+    );
+    process.env.DAE_PROVIDERS_FILE = provPath;
+    const s = initServices({ dataDir: dir, repoRoot: "/srv/daedalus" });
+    activeServices = s;
+
+    const [p] = s.db
+      .insert(projects)
+      .values({ name: "PersonalProj", localPath: dir, profile: "personal", geminiAllowed: true })
+      .returning()
+      .all();
+
+    const state = await s.getSecurityTestState(p!.id);
+    expect(state.preview.providers).toEqual({
+      planner: "claude",
+      workers: ["claude"],
+      all: ["claude"],
+    });
+  });
 });
 

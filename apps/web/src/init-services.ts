@@ -553,7 +553,12 @@ export function initServices({ dataDir, repoRoot, port }: ServicesOptions): Serv
     retryPush: async (projectId) => retryPush({ db, dataDir }, projectId),
     getSecurityTestState: async (projectId) =>
       getSecurityTestState(
-        { db, availableProviders: providers.map((p) => p.id) },
+        {
+          db,
+          availableProviders: providers
+            .filter((p) => p.enforcesPermissions === true)
+            .map((p) => p.id),
+        },
         projectId,
       ),
     startSecurityTest: async (projectId, budgets) => {
@@ -562,7 +567,9 @@ export function initServices({ dataDir, repoRoot, port }: ServicesOptions): Serv
           db,
           dataDir,
           sessions,
-          availableProviders: providers.map((p) => p.id),
+          availableProviders: providers
+            .filter((p) => p.enforcesPermissions === true)
+            .map((p) => p.id),
         },
         projectId,
         budgets,

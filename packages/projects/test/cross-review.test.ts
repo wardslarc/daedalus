@@ -33,7 +33,11 @@ const git = (cwd: string, ...args: string[]) =>
 const tsxCli = createRequire(import.meta.url).resolve("tsx/cli");
 const fakeAgent = fileURLToPath(new URL("../../providers/test/fixtures/fake-agent.ts", import.meta.url));
 
-const fake = (id: "claude" | "antigravity", allowedProfiles: ProviderEntry["allowedProfiles"] = ["work", "client", "personal"]): ProviderEntry => ({
+const fake = (
+  id: "claude" | "antigravity",
+  allowedProfiles: ProviderEntry["allowedProfiles"] = ["work", "client", "personal"],
+  enforcesPermissions = true,
+): ProviderEntry => ({
   id,
   kind: "acp",
   command: process.execPath,
@@ -41,6 +45,7 @@ const fake = (id: "claude" | "antigravity", allowedProfiles: ProviderEntry["allo
   roles: ["coder"],
   allowedProfiles: id === "antigravity" ? allowedProfiles.filter((p) => p !== "work") : allowedProfiles,
   version: "1.0.0",
+  enforcesPermissions,
 });
 
 describe("Cross-review (T6.2, SPEC#Review, ADR 0019)", () => {
@@ -1147,5 +1152,114 @@ And then final response:
       writeFileSync(alternatesFile, "/tmp/alt-objects-2\n");
       expect(hashGitCommonDir(gitDir)).not.toBe(withAltHash);
     });
+  });
+
+  describe("enforcesPermissions check on reviewer choice", () => {
+    it("Personal project, writer claude: unverified antigravity -> claude (no antigravity session); verified -> antigravity; DB row only -> claude", async () => {
+      const [proj] = db.insert(projects).values({
+        name: "Personal Unverified",
+        localPath: repoDir,
+        profile: "personal",
+        geminiAllowed: true,
+        defaultBranch: "main",
+      }).returning().all();
+
+      const provClaude = db.select().from(providers).where(eq(providers.name, "claude")).get()!;
+      const provAgy = db.select().from(providers).where(eq(providers.name, "antigravity")).get()!;
+
+      git(repoDir, "checkout", "-b", "daedalus/tu1", "daedalus/release-v1.0");
+      writeFileSync(join(repoDir, "u1.ts"), "export const u = 1;\n");
+      git(repoDir, "add", ".");
+      git(repoDir, "commit", "-m", "implement tu1");
+      git(repoDir, "checkout", "main");
+
+      const [t1] = db.insert(tasks).values({
+        projectId: proj!.id,
+        code: "TU1",
+        title: "Unverified test 1",
+        status: "in-review",
+        branch: "daedalus/tu1",
+      }).returning().all();
+
+      db.insert(runs).values({
+        taskId: t1!.id,
+        providerId: provClaude.id,
+        role: "implement",
+        start: new Date().toISOString(),
+      }).run();
+
+      // 1. Unverified antigravity in registry -> reviewer claude, no antigravity session started
+      const started1: string[] = [];
+      const spy1 = {
+        start: async (
+          p: Parameters<SessionManager["start"]>[0],
+          provId: string,
+          opts?: Parameters<SessionManager["start"]>[2],
+        ) => {
+          started1.push(provId);
+          return manager.start(p, provId, opts);
+        },
+      };
+      const res1 = await startCrossReview(
+        {
+          db,
+          dataDir,
+          sessions: spy1,
+          providers: [fake("claude", ["work", "client", "personal"], true), fake("antigravity", ["client", "personal"], false)],
+        },
+        proj!.id,
+        "TU1",
+      );
+      await res1.promise;
+
+      const rev1 = db.select().from(reviews).where(eq(reviews.id, res1.reviewId)).get()!;
+      expect(rev1.reviewer).toBe("claude");
+      expect(started1).not.toContain("antigravity");
+      const reviewRun1 = db.select().from(runs).where(eq(runs.taskId, t1!.id)).all().find((r) => r.role === "review");
+      expect(reviewRun1?.providerId).toBe(provClaude.id);
+
+      // 2. Verified antigravity in registry -> reviewer antigravity
+      const res2 = await startCrossReview(
+        {
+          db,
+          dataDir,
+          sessions: manager,
+          providers: [fake("claude", ["work", "client", "personal"], true), fake("antigravity", ["client", "personal"], true)],
+        },
+        proj!.id,
+        "TU1",
+      );
+      await res2.promise;
+
+      const rev2 = db.select().from(reviews).where(eq(reviews.id, res2.reviewId)).get()!;
+      expect(rev2.reviewer).toBe("antigravity");
+      const reviewRuns2 = db.select().from(runs).where(eq(runs.taskId, t1!.id)).all().filter((r) => r.role === "review");
+      expect(reviewRuns2.at(-1)?.providerId).toBe(provAgy.id);
+
+      // 3. Only a database row (no registry providers passed) -> reviewer claude
+      const started3: string[] = [];
+      const spy3 = {
+        start: async (
+          p: Parameters<SessionManager["start"]>[0],
+          provId: string,
+          opts?: Parameters<SessionManager["start"]>[2],
+        ) => {
+          started3.push(provId);
+          return manager.start(p, provId, opts);
+        },
+      };
+      const res3 = await startCrossReview(
+        { db, dataDir, sessions: spy3 },
+        proj!.id,
+        "TU1",
+      );
+      await res3.promise;
+
+      const rev3 = db.select().from(reviews).where(eq(reviews.id, res3.reviewId)).get()!;
+      expect(rev3.reviewer).toBe("claude");
+      expect(started3).not.toContain("antigravity");
+      const reviewRuns3 = db.select().from(runs).where(eq(runs.taskId, t1!.id)).all().filter((r) => r.role === "review");
+      expect(reviewRuns3.at(-1)?.providerId).toBe(provClaude.id);
+    }, 30_000);
   });
 });

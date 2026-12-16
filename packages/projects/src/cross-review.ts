@@ -663,20 +663,16 @@ export async function startCrossReview(
     reviewer = "claude";
   } else {
     const other = writerName === "claude" ? "antigravity" : "claude";
-    let otherAllowed = false;
+    let otherAllowed: boolean;
     try {
       assertProviderAllowed(project, other);
       const registryEntry = deps.providers?.find((p) => p.id === other);
       if (registryEntry) {
-        otherAllowed = (registryEntry.allowedProfiles as readonly string[]).includes(project.profile);
+        otherAllowed =
+          registryEntry.enforcesPermissions === true &&
+          (registryEntry.allowedProfiles as readonly string[]).includes(project.profile);
       } else {
-        const provInDb = db.select().from(providersTable).where(eq(providersTable.name, other)).get();
-        if (provInDb) {
-          const allowed = Array.isArray(provInDb.allowedProfiles)
-            ? provInDb.allowedProfiles
-            : JSON.parse(provInDb.allowedProfiles as string);
-          otherAllowed = (allowed as string[]).includes(project.profile);
-        }
+        otherAllowed = false;
       }
     } catch {
       otherAllowed = false;

@@ -41,13 +41,14 @@ Sections are linkable as `[[SPEC#<Heading>]]`.
 - Free sessions on any project with Claude or Antigravity.
 
 ## Review
-- Cross-review: the provider that did not write the change reviews it, read-only and sandboxed.
+- Cross-review: the provider that did not write the change reviews it, read-only and sandboxed. If that provider isn't verified to ask for permission (see Providers), a second Claude session reviews instead.
 - Shows diff, check results, findings, and Claude's triage.
 - Gates: checks pass, secret scan clean, dependency check, flag edited/deleted tests.
 - Actions: approve and merge into the release branch, send back with notes, discard. Approving never touches `main`.
 
 ## Providers
-- Each AI is an entry in `providers.json`: id, kind (`acp` | `cli`), command, args, roles (`lead` | `coder` | `reviewer` | `reader`), allowed profiles, pinned version.
+- Each AI is an entry in `providers.json`: id, kind (`acp` | `cli`), command, args, roles (`lead` | `coder` | `reviewer` | `reader`), allowed profiles, pinned version, and whether it is verified to ask for permission (`enforcesPermissions`, off unless set).
+- Only a provider with `enforcesPermissions` may run read-only or tools-only sessions (cross-review, change impact, security test). It is turned on only after a real test of the pinned version shows that it asks; a new version needs a new test.
 - 1.0 providers: Claude (`claude-agent-acp`) and Antigravity (`agy`).
 - CLI fallback runs the command inside node-pty.
 
@@ -100,7 +101,7 @@ Sections are linkable as `[[SPEC#<Heading>]]`.
 - A planner agent (Claude) reads the spec, routes, WebSocket contract and release diff, and writes a shared checklist of what to probe.
 - Worker agents each own one area: auth and sessions; CSRF, Origin and WebSocket; injection and path traversal; secrets and data exposure; dependencies; profile-rule bypass. They use only Daedalus's fixed, non-destructive tools (HTTP through the proxy, Playwright, static scanners). Profile rules decide the providers (Work: Claude only).
 - A finding counts only with proof: the request and response, or a test, that reproduces it.
-- The provider that didn't find it replays the proof; unconfirmed findings are shown as "plausible".
+- The provider that didn't find it replays the proof (a second Claude session when the other provider isn't verified to ask for permission); unconfirmed findings are shown as "plausible".
 - Once fixed, a finding's proof is saved in the project as a security test, so the gate re-runs it on every release without a model.
 - Time and request budgets per run; the owner starts every run and sees usage before it starts.
 

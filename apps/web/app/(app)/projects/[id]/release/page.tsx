@@ -2412,7 +2412,8 @@ export default function ReleaseGatePage() {
                   <FindingCard
                     key={f.id}
                     finding={f}
-                    sectestStatus={linkedSectest?.status}
+                    sectestStatus={f.sectestStatus ?? linkedSectest?.status}
+                    sectestSeverity={f.sectestSeverity ?? linkedSectest?.severity}
                     activeDialog={activeDialog}
                     onOpenDialog={(type) =>
                       setActiveDialog({
@@ -2562,6 +2563,7 @@ function CheckRow({
 function FindingCard({
   finding,
   sectestStatus,
+  sectestSeverity,
   activeDialog,
   onOpenDialog,
   onCloseDialog,
@@ -2572,6 +2574,7 @@ function FindingCard({
 }: {
   finding: FindingItem;
   sectestStatus?: "reproduced" | "confirmed" | "plausible";
+  sectestSeverity?: "critical" | "high" | "medium" | "low";
   activeDialog: {
     findingId: number;
     type: "fix" | "accept" | "defer";
@@ -2588,6 +2591,11 @@ function FindingCard({
   const isDialogOpen = activeDialog?.findingId === finding.id;
   const isBlocking = finding.blocking;
   const isOpen = finding.state === "open";
+  const isConfirmedHighOrCritical =
+    sectestStatus === "confirmed" &&
+    (sectestSeverity === "critical" || sectestSeverity === "high") &&
+    !finding.needsManualRetest;
+  const canAcceptOrDefer = !isBlocking && !isConfirmedHighOrCritical;
   const isCrEligible =
     isOpen && ((finding.check === "uat" && finding.outcome === "change-request") || !isBlocking);
 
@@ -2657,7 +2665,7 @@ function FindingCard({
           >
             Make fix task
           </button>
-          {!isBlocking && (
+          {canAcceptOrDefer && (
             <>
               <button
                 type="button"

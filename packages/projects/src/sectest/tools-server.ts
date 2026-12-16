@@ -724,13 +724,37 @@ export async function startSectestControlServer(): Promise<SectestControlServerH
       }
 
       const replayResult = await run.replayProof(replayRequests, v.value.matcher);
-      if (!replayResult.reproduced) {
+      if (replayResult.aborted) {
+        sendJson(409, {
+          ok: false,
+          stored: false,
+          error: replayResult.reason || "Proof replay stopped before completion",
+        });
+        return;
+      }
+      if (replayResult.errored || !replayResult.reproduced) {
         sendJson(422, {
           ok: false,
           stored: false,
           error: replayResult.reason || "Proof did not reproduce against a fresh instance",
         });
         return;
+      }
+
+      const requestsIdentical =
+        JSON.stringify(replayRequests) === JSON.stringify(storedRequests);
+      let proofReplayable = requestsIdentical;
+      if (!requestsIdentical) {
+        const storedReplayResult = await run.replayProof(storedRequests, v.value.matcher);
+        if (storedReplayResult.aborted) {
+          sendJson(409, {
+            ok: false,
+            stored: false,
+            error: storedReplayResult.reason || "Proof replay stopped before completion",
+          });
+          return;
+        }
+        proofReplayable = Boolean(storedReplayResult.reproduced && !storedReplayResult.errored);
       }
 
       const proof: SectestProof = {
@@ -751,6 +775,7 @@ export async function startSectestControlServer(): Promise<SectestControlServerH
           foundByProvider: run.currentProvider || "claude",
           status: "reproduced",
           proof,
+          proofReplayable,
           replayedAt: new Date().toISOString(),
         })
         .returning()
@@ -762,6 +787,7 @@ export async function startSectestControlServer(): Promise<SectestControlServerH
           stored: true,
           findingId: inserted.id,
           status: inserted.status,
+          proofReplayable,
         },
       });
       return;

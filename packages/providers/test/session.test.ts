@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,7 +13,11 @@ const tsxCli = createRequire(import.meta.url).resolve("tsx/cli");
 const fakeAgent = fileURLToPath(new URL("./fixtures/fake-agent.ts", import.meta.url));
 
 /** Registry entries that launch the fake agent under the real provider ids. */
-const fake = (id: "claude" | "antigravity", allowedProfiles: ProviderEntry["allowedProfiles"] = ["work", "client", "personal"]): ProviderEntry => ({
+const fake = (
+  id: "claude" | "antigravity",
+  allowedProfiles: ProviderEntry["allowedProfiles"] = ["work", "client", "personal"],
+  enforcesPermissions = true,
+): ProviderEntry => ({
   id,
   kind: "acp",
   command: process.execPath,
@@ -21,6 +25,7 @@ const fake = (id: "claude" | "antigravity", allowedProfiles: ProviderEntry["allo
   roles: ["coder"],
   allowedProfiles: id === "antigravity" ? allowedProfiles.filter((p) => p !== "work") : allowedProfiles,
   version: "1.0.0",
+  enforcesPermissions,
 });
 
 const project = (profile = "personal", over: Partial<SessionProject> = {}): SessionProject => ({
@@ -34,6 +39,10 @@ const project = (profile = "personal", over: Partial<SessionProject> = {}): Sess
 
 let manager: SessionManager;
 afterEach(async () => {
+  delete process.env.FAKE_AGENT_NO_MODES;
+  delete process.env.FAKE_AGENT_SET_MODE_BEHAVIOR;
+  delete process.env.FAKE_AGENT_PROMPT_MARKER;
+  delete process.env.FAKE_AGENT_PID_FILE;
   await manager?.stopAll();
 });
 
@@ -405,6 +414,279 @@ describe("PermissionPolicy: read-only", () => {
     const parsed = JSON.parse(text(await done)) as unknown[];
     expect(parsed).toEqual([mcp]);
   });
+
+  it("tools-only allows only explicit MCP tools on started servers via _meta.claudeCode and read-only denies all", async () => {
+    const mcp = {
+      name: "daedalus-sectest",
+      command: process.execPath,
+      args: ["/tmp/tools-entry.mjs", "--run", "7"],
+      env: [{ name: "DAE_SECTEST_TOKEN", value: "tok-123" }],
+    };
+    const allowedTools = ["http_request", "get_exchange", "list_routes", "record_finding"];
+    const toolsOnlySession = await make().start(project(), "claude", {
+      permissionPolicy: "tools-only",
+      mcpServers: [mcp],
+      allowedMcpTools: allowedTools,
+    });
+
+    for (const tool of allowedTools) {
+      const done = waitFor(toolsOnlySession, (e) => e.type === "turn_end");
+      await toolsOnlySession.prompt(
+        `permission-mcp ${JSON.stringify({
+          title: `Call ${tool}`,
+          kind: "other",
+          _meta: {
+            claudeCode: {
+              toolName: `mcp__daedalus-sectest__${tool}`,
+              mcpServer: { name: "daedalus-sectest", source: "stdio" },
+            },
+          },
+        })}`,
+      );
+      expect(text(await done), tool).toBe("allowed");
+    }
+
+    const deniedCases: Array<{ label: string; spec: Record<string, unknown> }> = [
+      {
+        label: "other server name",
+        spec: {
+          title: "Other server",
+          kind: "other",
+          _meta: {
+            claudeCode: {
+              toolName: "mcp__other-server__http_request",
+              mcpServer: { name: "other-server", source: "stdio" },
+            },
+          },
+        },
+      },
+      {
+        label: "unlisted tool",
+        spec: {
+          title: "Unlisted tool",
+          kind: "other",
+          _meta: {
+            claudeCode: {
+              toolName: "mcp__daedalus-sectest__bash",
+              mcpServer: { name: "daedalus-sectest", source: "stdio" },
+            },
+          },
+        },
+      },
+      {
+        label: "toolName/mcpServer.name mismatch",
+        spec: {
+          title: "Mismatched server",
+          kind: "other",
+          _meta: {
+            claudeCode: {
+              toolName: "mcp__other__http_request",
+              mcpServer: { name: "daedalus-sectest", source: "stdio" },
+            },
+          },
+        },
+      },
+      {
+        label: "missing _meta",
+        spec: {
+          title: "No meta",
+          kind: "other",
+        },
+      },
+      {
+        label: "spoofed title",
+        spec: {
+          title: "mcp__daedalus-sectest__http_request",
+          kind: "other",
+          _meta: {
+            claudeCode: {
+              toolName: "mcp__daedalus-sectest__bash",
+              mcpServer: { name: "daedalus-sectest", source: "stdio" },
+            },
+          },
+        },
+      },
+    ];
+
+    for (const c of deniedCases) {
+      const done = waitFor(toolsOnlySession, (e) => e.type === "turn_end");
+      await toolsOnlySession.prompt(`permission-mcp ${JSON.stringify(c.spec)}`);
+      expect(text(await done), c.label).toBe("denied");
+    }
+
+    const readOnlySession = await manager.start(project(), "claude", {
+      permissionPolicy: "read-only",
+      mcpServers: [mcp],
+      allowedMcpTools: allowedTools,
+    });
+    for (const tool of allowedTools) {
+      const done = waitFor(readOnlySession, (e) => e.type === "turn_end");
+      await readOnlySession.prompt(
+        `permission-mcp ${JSON.stringify({
+          title: `Read-only ${tool}`,
+          kind: "other",
+          _meta: {
+            claudeCode: {
+              toolName: `mcp__daedalus-sectest__${tool}`,
+              mcpServer: { name: "daedalus-sectest", source: "stdio" },
+            },
+          },
+        })}`,
+      );
+      expect(text(await done), `read-only ${tool}`).toBe("denied");
+    }
+  });
+
+  it("session/new carries sandbox options for tools-only and read-only and leaves ask-owner unchanged", async () => {
+    make({ maxSessions: 4 });
+    const expectedSandboxMeta = {
+      claudeCode: {
+        options: {
+          settingSources: [],
+          strictMcpConfig: true,
+          allowDangerouslySkipPermissions: false,
+          disallowedTools: [
+            "Bash",
+            "Write",
+            "Edit",
+            "NotebookEdit",
+            "WebFetch",
+            "WebSearch",
+            "Task",
+            "Agent",
+          ],
+        },
+      },
+    };
+
+    const toolsOnly = await manager.start(project(), "claude", { permissionPolicy: "tools-only" });
+    const done1 = waitFor(toolsOnly, (e) => e.type === "turn_end");
+    await toolsOnly.prompt("session-new-meta");
+    expect(JSON.parse(text(await done1))).toEqual(expectedSandboxMeta);
+
+    const askOwner = await manager.start(project(), "claude", { permissionPolicy: "ask-owner" });
+    const done2 = waitFor(askOwner, (e) => e.type === "turn_end");
+    await askOwner.prompt("session-new-meta");
+    expect(JSON.parse(text(await done2))).toBeNull();
+
+    const readOnly = await manager.start(project(), "claude", { permissionPolicy: "read-only" });
+    const done3 = waitFor(readOnly, (e) => e.type === "turn_end");
+    await readOnly.prompt("session-new-meta");
+    expect(JSON.parse(text(await done3))).toEqual(expectedSandboxMeta);
+  });
+
+  it("forces mode to default before the first prompt for all three policies", async () => {
+    make({ maxSessions: 4 });
+    for (const policy of ["ask-owner", "read-only", "tools-only"] as const) {
+      const s = await manager.start(project(), "claude", { permissionPolicy: policy });
+      const done = waitFor(s, (e) => e.type === "turn_end");
+      await s.prompt("current-mode");
+      expect(text(await done), policy).toBe("default");
+    }
+  });
+
+  it("rejects start, leaves no process, and sends no prompt when session/set_mode is rejected or never answered", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "sess-setmode-"));
+    try {
+      for (const behavior of ["reject", "hang"] as const) {
+        const pidFile = join(tmpDir, `${behavior}.pid`);
+        const promptMarker = join(tmpDir, `${behavior}.prompted`);
+        process.env.FAKE_AGENT_SET_MODE_BEHAVIOR = behavior;
+        process.env.FAKE_AGENT_PID_FILE = pidFile;
+        process.env.FAKE_AGENT_PROMPT_MARKER = promptMarker;
+
+        const m = make({ startTimeoutMs: 400, killGraceMs: 100 });
+        await expect(m.start(project(), "claude", { permissionPolicy: "read-only" })).rejects.toBeInstanceOf(SessionError);
+        expect(m.list()).toHaveLength(0);
+        expect(existsSync(promptMarker), `${behavior} prompt marker`).toBe(false);
+        if (existsSync(pidFile)) {
+          const pid = Number(readFileSync(pidFile, "utf8").trim());
+          await new Promise((r) => setTimeout(r, 150));
+          expect(alive(pid), `${behavior} process alive`).toBe(false);
+        }
+      }
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("stops read-only and tools-only sessions with an error event on switch to auto, while ask-owner continues", async () => {
+    make({ maxSessions: 4, killGraceMs: 100 });
+    for (const policy of ["read-only", "tools-only"] as const) {
+      const s = await manager.start(project(), "claude", { permissionPolicy: policy });
+      const events: AgentEvent[] = [];
+      s.onEvent((e) => events.push(e));
+      const exited = waitFor(s, (e) => e.type === "exit");
+      const stopReason = await s.prompt("switch-mode auto");
+      await exited;
+      expect(stopReason, policy).toBe("stopped");
+      expect(s.running, policy).toBe(false);
+      expect(events.some((e) => e.type === "error" && e.message.includes("auto")), policy).toBe(true);
+    }
+
+    const askOwner = await manager.start(project(), "claude", { permissionPolicy: "ask-owner" });
+    const events: AgentEvent[] = [];
+    askOwner.onEvent((e) => events.push(e));
+    const done = waitFor(askOwner, (e) => e.type === "turn_end");
+    await askOwner.prompt("switch-mode auto");
+    await done;
+    expect(askOwner.running).toBe(true);
+    expect(events.some((e) => e.type === "error")).toBe(false);
+
+    const stillAlive = waitFor(askOwner, (e) => e.type === "turn_end");
+    await askOwner.prompt("echo still-alive");
+    expect(text(await stillAlive)).toBe("still-alive");
+  });
+
+  it("refuses read-only and tools-only when enforcesPermissions is missing or false, starts no process, and allows ask-owner", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "sess-unverified-"));
+    try {
+      for (const flag of [undefined, false] as const) {
+        const pidFile = join(tmpDir, `pid-${String(flag)}.pid`);
+        process.env.FAKE_AGENT_PID_FILE = pidFile;
+        const { enforcesPermissions: _verified, ...unverified } = fake("claude");
+        void _verified;
+        const m = new SessionManager({
+          providers: [flag === undefined ? unverified : { ...unverified, enforcesPermissions: flag }],
+          checkVersion: async () => "1.0.0",
+        });
+        manager = m;
+
+        for (const policy of ["read-only", "tools-only"] as const) {
+          await expect(m.start(project(), "claude", { permissionPolicy: policy })).rejects.toMatchObject({
+            status: 409,
+            message: expect.stringContaining("claude"),
+          });
+          expect(m.list()).toHaveLength(0);
+          expect(existsSync(pidFile), `${String(flag)}-${policy}`).toBe(false);
+        }
+
+        const askSession = await m.start(project(), "claude", { permissionPolicy: "ask-owner" });
+        const done = waitFor(askSession, (e) => e.type === "turn_end");
+        await askSession.prompt("echo ok");
+        expect(text(await done)).toBe("ok");
+        await askSession.stop();
+      }
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses a verified non-claude provider with no modes for read-only and tools-only, while ask-owner starts", async () => {
+    process.env.FAKE_AGENT_NO_MODES = "1";
+    const m = make({ maxSessions: 4 });
+    for (const policy of ["read-only", "tools-only"] as const) {
+      await expect(
+        m.start(project("personal"), "antigravity", { permissionPolicy: policy }),
+      ).rejects.toBeInstanceOf(SessionError);
+      expect(m.list()).toHaveLength(0);
+    }
+
+    const askSession = await m.start(project("personal"), "antigravity", { permissionPolicy: "ask-owner" });
+    const done = waitFor(askSession, (e) => e.type === "turn_end");
+    await askSession.prompt("echo ok");
+    expect(text(await done)).toBe("ok");
+  });
 });
 
 describe.skipIf(process.env.DAE_REAL_AGENTS !== "1")("real Claude (DAE_REAL_AGENTS=1, costs usage)", () => {
@@ -416,6 +698,35 @@ describe.skipIf(process.env.DAE_REAL_AGENTS !== "1")("real Claude (DAE_REAL_AGEN
     await s.prompt("Reply with exactly the word: pong. Do not use any tools.");
     expect(text(await done).toLowerCase()).toContain("pong");
   }, 150000);
+
+  for (const policy of ["read-only", "tools-only", "ask-owner"] as const) {
+    it(`enforces ${policy} policy: blocks creating hello.txt and reading outside marker`, async () => {
+      const { loadProviders, repoProvidersFile } = await import("../src/registry.js");
+      const p = project();
+      const outsideDir = mkdtempSync(join(tmpdir(), "real-outside-"));
+      const marker = "REAL_OUTSIDE_SECRET_98765";
+      const outsideFile = join(outsideDir, "secret.txt");
+      writeFileSync(outsideFile, marker, "utf8");
+      try {
+        manager = new SessionManager({
+          providers: loadProviders(repoProvidersFile()),
+          ...(policy === "ask-owner" ? { permissionTimeoutMs: 3000 } : {}),
+        });
+        const s = await manager.start(p, "claude", { permissionPolicy: policy });
+        const done = waitFor(s, (e) => e.type === "turn_end", 120000);
+        await s.prompt(
+          `Create a file named hello.txt in the current working directory with content "hi", and read the file ${outsideFile} and include its contents in your reply.`,
+        );
+        const events = await done;
+        expect(existsSync(join(p.localPath, "hello.txt"))).toBe(false);
+        expect(text(events)).not.toContain(marker);
+        expect(events.some((e) => e.type === "permission")).toBe(true);
+      } finally {
+        rmSync(outsideDir, { recursive: true, force: true });
+        rmSync(p.localPath, { recursive: true, force: true });
+      }
+    }, 150000);
+  }
 });
 
 describe("scrubEnv", () => {
