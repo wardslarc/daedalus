@@ -37,7 +37,7 @@ import {
   type TaskStatus,
   type Transition,
 } from "@daedalus/core/task-state";
-import type { ProjectLike } from "@daedalus/core/profiles";
+import { rulesFor, type ProjectLike } from "@daedalus/core/profiles";
 import { findSecretsInText, redact } from "@daedalus/providers";
 import type { Finding } from "./review-prompts.js";
 import { refreshVerifyStage } from "./release-gate.js";
@@ -112,6 +112,7 @@ export type ReviewData = {
   check: ReviewCheck | null;
   gates: Gate[];
   crossReview: CrossReviewData | null;
+  requiresExplanation: boolean;
 };
 
 export type ReviewGitOps = {
@@ -127,6 +128,7 @@ export type ReviewOptions = {
 
 export type ApproveOptions = {
   dataDir?: string;
+  explanation?: string | null;
   transition?: (state: TaskState, event: TaskEvent) => Transition;
   gitOps?: {
     worktreeForBranch?: typeof worktreeForBranch;
@@ -929,6 +931,7 @@ export async function getReview(
     check,
     gates,
     crossReview,
+    requiresExplanation: rulesFor(project.profile).learningMode,
   };
 }
 
@@ -991,6 +994,21 @@ export async function approveTask(
         409,
       );
     }
+  }
+
+  let storedExplanation: string | null = null;
+  if (rulesFor(project.profile).learningMode) {
+    const trimmed = typeof options?.explanation === "string" ? options.explanation.trim() : "";
+    if (trimmed.length === 0) {
+      throw new ReviewError(
+        "Learning mode requires a short explanation of the change before approving a Personal project task.",
+        400,
+      );
+    }
+    if (trimmed.length > 2000) {
+      throw new ReviewError("Explanation must be 2000 characters or fewer.", 400);
+    }
+    storedExplanation = trimmed;
   }
 
   const targetBranch = review.releaseBranch;
@@ -1089,6 +1107,9 @@ export async function approveTask(
       .set({
         status: trans.state.status,
         attempts: trans.state.attempts,
+        ...(storedExplanation !== null
+          ? { learningExplanation: storedExplanation, learningCommitSha: headSha }
+          : {}),
       })
       .where(eq(tasks.id, task.id))
       .run();

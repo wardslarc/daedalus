@@ -17,6 +17,7 @@ import {
   docNodes,
   docLinks,
   shapingState,
+  providerQuota,
 } from "../src/index.js";
 
 describe("@daedalus/db", () => {
@@ -41,6 +42,7 @@ describe("@daedalus/db", () => {
       "gate_runs",
       "inbox",
       "projects",
+      "provider_quota",
       "providers",
       "releases",
       "review_acks",
@@ -790,11 +792,9 @@ describe("@daedalus/db", () => {
       })
       .returning()
       .all();
-    const [task] = before
-      .insert(tasks)
-      .values({ projectId: proj!.id, code: "T1", title: "Owner Mig", tag: "you" })
-      .returning()
-      .all();
+    const task = before.$client
+      .prepare("INSERT INTO tasks (project_id, code, title, tag) VALUES (?, 'T1', 'Owner Mig', 'you') RETURNING id")
+      .get(proj!.id) as { id: number };
     const [existingRun] = before
       .insert(runs)
       .values({
@@ -957,5 +957,43 @@ describe("openDb transactions", () => {
       expect((txErr as { code?: string }).code).toBe("SQLITE_BUSY_SNAPSHOT");
       expect(db.select().from(projects).all().map((p) => p.name)).toEqual(["From other"]);
     });
+  });
+
+  it("includes last_warned_key on provider_quota and matches 0020_snapshot.json", () => {
+    const db = openDb(":memory:");
+    db.insert(providerQuota)
+      .values({
+        providerName: "claude",
+        lastWarnedKey: "warning:100:200",
+      })
+      .run();
+    const row = db
+      .select()
+      .from(providerQuota)
+      .where(eq(providerQuota.providerName, "claude"))
+      .get();
+    expect(row?.lastWarnedKey).toBe("warning:100:200");
+
+    const metaDir = join(fileURLToPath(new URL("..", import.meta.url)), "migrations", "meta");
+    const snap19 = JSON.parse(readFileSync(join(metaDir, "0019_snapshot.json"), "utf8")) as {
+      id: string;
+      tables: Record<string, unknown>;
+    };
+    const snap20 = JSON.parse(readFileSync(join(metaDir, "0020_snapshot.json"), "utf8")) as {
+      id: string;
+      prevId: string;
+      tables: Record<string, { columns: Record<string, unknown> }>;
+    };
+    expect(snap20.prevId).toBe(snap19.id);
+    expect(snap20.id).not.toBe(snap19.id);
+    const providerQuotaTable = snap20.tables.provider_quota;
+    expect(providerQuotaTable).toBeDefined();
+    if (!providerQuotaTable) {
+      throw new Error("Expected provider_quota table in 0020_snapshot.json");
+    }
+    expect(Object.keys(providerQuotaTable.columns)).toContain("last_warned_key");
+    for (const table of Object.keys(snap19.tables)) {
+      expect(snap20.tables[table]).toEqual(snap19.tables[table]);
+    }
   });
 });

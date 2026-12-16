@@ -2,6 +2,9 @@
 
 import { useState, useEffect, useRef, useCallback } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
+import type { InboxItem } from "@daedalus/projects";
+import { useInbox } from "../../components/inbox-notifier";
 import { useProfile, type Profile } from "../../components/use-profile";
 import { postJson } from "../../csrf-fetch";
 import { MergeKitControl } from "./merge-kit-control";
@@ -32,12 +35,24 @@ function formatGitHost(host: string | null): string {
 }
 
 export default function ProjectsPage() {
+  const router = useRouter();
   const [currentProfile, selectProfile] = useProfile();
   const [projects, setProjects] = useState<ProjectData[]>([]);
   const [search, setSearch] = useState("");
   // Cards whose kit was just merged, so they can say so after the list reloads.
   const [mergedIds, setMergedIds] = useState<Set<number>>(() => new Set());
   const [isHydrated, setIsHydrated] = useState(false);
+
+  // Inbox & browser notifications state (provided globally by InboxProvider in layout.tsx)
+  const {
+    items: inboxItems,
+    unreadCount,
+    notificationsEnabled,
+    notificationsBlocked,
+    toggleNotifications,
+    markItemRead: handleMarkInboxRead,
+    markAllRead: handleMarkAllRead,
+  } = useInbox();
 
   // Dialog states
   const [isImportOpen, setIsImportOpen] = useState(false);
@@ -94,6 +109,11 @@ export default function ProjectsPage() {
     setIsHydrated(true);
     void loadProjects();
   }, [loadProjects]);
+
+  const handleOpenInboxItem = async (item: InboxItem) => {
+    await handleMarkInboxRead(item.id);
+    router.push(item.link);
+  };
 
   // Dialog open side effects
   useEffect(() => {
@@ -520,9 +540,64 @@ export default function ProjectsPage() {
         <aside id="inbox" className="needs-you-panel inbox-panel" aria-label="Waiting on you">
           <div className="needs-you-header">
             <h2 className="needs-you-title">Needs you</h2>
-            <span className="inbox-badge">0</span>
+            <span className="inbox-badge">{unreadCount}</span>
           </div>
-          <p className="needs-you-empty">Nothing needs you.</p>
+
+          <div className="inbox-controls">
+            <button
+              type="button"
+              className={`btn-secondary-sm inbox-notify-btn ${notificationsEnabled ? "active" : ""}`}
+              aria-pressed={notificationsEnabled}
+              onClick={toggleNotifications}
+            >
+              {notificationsEnabled ? "Notifications on" : "Notifications off"}
+            </button>
+            {unreadCount > 0 && (
+              <button
+                type="button"
+                className="btn-secondary-sm"
+                onClick={handleMarkAllRead}
+              >
+                Mark all read
+              </button>
+            )}
+          </div>
+
+          {notificationsBlocked && (
+            <p className="inbox-notify-blocked" role="status">
+              Browser blocks notifications. Allow notifications in your browser settings.
+            </p>
+          )}
+
+          {inboxItems.length === 0 ? (
+            <p className="needs-you-empty">Nothing needs you.</p>
+          ) : (
+            <ul className="inbox-list">
+              {inboxItems.map((item) => (
+                <li key={item.id} className="inbox-item" data-testid={`inbox-item-${item.id}`}>
+                  <button
+                    type="button"
+                    className="inbox-item-open"
+                    onClick={() => handleOpenInboxItem(item)}
+                  >
+                    <span className={`inbox-kind-badge kind-${item.kind}`}>
+                      {item.kind.replace("_", " ")}
+                    </span>
+                    <span className="inbox-item-title">{item.title}</span>
+                    <span className="inbox-item-meta">{item.projectName}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="inbox-item-read-btn"
+                    onClick={() => handleMarkInboxRead(item.id)}
+                    aria-label={`Mark ${item.title} read`}
+                  >
+                    Mark read
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
         </aside>
       </div>
 

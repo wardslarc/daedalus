@@ -169,6 +169,9 @@ Done when: Task passes.
         page.locator(".review-gate-card", { hasText: "Cross-review" }).getByText("Acknowledged"),
       ).toBeVisible();
 
+      // Personal learning mode requires a short explanation before Approve unlocks
+      await page.getByLabel("Explain this change (Personal learning mode)").fill("Implements task T1.1 cleanly.");
+
       // Approve button should be enabled (check passed, no secrets or dependencies touched)
       const approveBtn = page.getByRole("button", { name: "Approve & Merge" });
       await expect(approveBtn).toBeEnabled();
@@ -436,6 +439,8 @@ Done when: Task passes.
         approvePayload = req.postDataJSON() as Record<string, unknown>;
         await route.continue();
       });
+
+      await page.getByLabel("Explain this change (Personal learning mode)").fill("Reviewed headSha snapshot.");
 
       const approveBtn = page.getByRole("button", { name: "Approve & Merge" });
       await expect(approveBtn).toBeEnabled();

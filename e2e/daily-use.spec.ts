@@ -176,10 +176,24 @@ Done when: Owner task reaches review and failed agent task can be run again
 
       // 2. Agent task: Run -> Check failed -> inline Run again -> Queued
       const agentCardQueued = queuedCol.getByTestId("task-card-T1.2");
-      await expect(agentCardQueued).toBeVisible();
-      await agentCardQueued.getByRole("button", { name: "Run" }).click();
-
       const agentCardFailed = checkFailedCol.getByTestId("task-card-T1.2");
+      const actionErrorAlert = page.locator(".pipeline-action-error");
+      await expect(agentCardQueued).toBeVisible();
+
+      for (;;) {
+        await agentCardQueued.getByRole("button", { name: "Run" }).click();
+        await expect(agentCardFailed.or(actionErrorAlert)).toBeVisible({ timeout: 20_000 });
+        if (await actionErrorAlert.isVisible()) {
+          const msg = (await actionErrorAlert.locator("span").first().textContent())?.trim() ?? "";
+          expect(msg).toBe("2 tasks already running across all projects");
+          await actionErrorAlert.getByRole("button", { name: "Dismiss" }).click();
+          await expect(actionErrorAlert).toHaveCount(0);
+          await page.waitForTimeout(250);
+          continue;
+        }
+        break;
+      }
+
       await expect(agentCardFailed).toBeVisible({ timeout: 20_000 });
       await expect(agentCardFailed.locator(".pipeline-check-output-text")).toContainText(
         "AGENT_CHECK_FAILED",

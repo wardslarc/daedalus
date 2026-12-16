@@ -63,7 +63,10 @@ export function toErrorResponse(err: unknown): Response {
       e.name === "ShipError" ||
       e.name === "SectestError" ||
       e.name === "InstanceError" ||
-      e.name === "CheckExecError") &&
+      e.name === "CheckExecError" ||
+      e.name === "DocsReadError" ||
+      e.name === "InboxError" ||
+      e.name === "UsageError") &&
     typeof e.status === "number"
   ) {
     return jsonResponse(e.status, { error: message });

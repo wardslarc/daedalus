@@ -43,6 +43,7 @@ afterEach(async () => {
   delete process.env.FAKE_AGENT_SET_MODE_BEHAVIOR;
   delete process.env.FAKE_AGENT_PROMPT_MARKER;
   delete process.env.FAKE_AGENT_PID_FILE;
+  delete process.env.FAKE_AGENT_STARTUP_NOISE;
   await manager?.stopAll();
 });
 
@@ -985,5 +986,26 @@ describe("scrubEnv", () => {
       PUBLIC_URL: "https://example.com/app",
     });
     expect(Object.keys(out).sort()).toEqual(["HOME", "LANG", "PATH", "PUBLIC_URL"]);
+  });
+
+  it("passes sessionId to onUsage on usage_update events", async () => {
+    process.env.FAKE_AGENT_STARTUP_NOISE = "1";
+    const usageInfos: Array<{ sessionId: string; providerId: string; projectId: number; used: number }> = [];
+    const m = make({
+      maxSessions: 4,
+      onUsage: ({ sessionId, providerId, projectId, event }) => {
+        usageInfos.push({ sessionId, providerId, projectId, used: event.used });
+      },
+    });
+    const p = project();
+    try {
+      const s = await m.start(p, "claude");
+      expect(usageInfos.length).toBeGreaterThanOrEqual(1);
+      expect(usageInfos[0]?.sessionId).toBe(s.id);
+      expect(usageInfos[0]?.providerId).toBe("claude");
+      expect(usageInfos[0]?.projectId).toBe(p.id);
+    } finally {
+      rmSync(p.localPath, { recursive: true, force: true });
+    }
   });
 });

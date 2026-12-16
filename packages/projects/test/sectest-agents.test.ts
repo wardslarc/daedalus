@@ -590,6 +590,7 @@ describe("Security test agents & proof replay (T6.9b, ADR 0028)", () => {
           unfixedSha,
           {
             dataDir,
+            explanation: "Fix task approved in sectest",
             transition: () => ({ state: { status: "done", attempts: 1 }, inbox: null }),
           },
         );
@@ -896,6 +897,7 @@ describe("Security test agents & proof replay (T6.9b, ADR 0028)", () => {
 
         await approveTask(db, project, fixTask.code, fixSha, {
           dataDir,
+          explanation: "Cookie-auth fix task approved",
           transition: () => ({ state: { status: "done", attempts: 1 }, inbox: null }),
         });
 

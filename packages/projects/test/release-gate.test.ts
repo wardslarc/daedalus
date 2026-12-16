@@ -9,6 +9,7 @@ import {
   approvedMocks,
   gateFindings,
   gateRuns,
+  inbox,
   openDb,
   projects,
   providers,
@@ -2424,6 +2425,43 @@ packages:
           reason: "Trying to accept confirmed critical after failed fix",
         }),
       ).rejects.toMatchObject({ status: 400 });
+    });
+
+    it("inserts one approval inbox item when refreshVerifyStage moves a release into Verify", () => {
+      db.update(shapingState)
+        .set({
+          activeMilestoneVersion: "v1.0",
+          activeMilestoneCode: "M1",
+          activeMilestoneFrozen: true,
+          activeMilestoneVerifyStartedAt: null,
+        })
+        .where(eq(shapingState.projectId, projectRow.id))
+        .run();
+
+      db.insert(tasks)
+        .values({
+          projectId: projectRow.id,
+          code: "T1.1",
+          title: "Last milestone task",
+          tag: "claude",
+          checkCommand: "echo ok",
+          status: "done",
+          milestoneCode: "M1",
+          frozenAt: new Date().toISOString(),
+        })
+        .run();
+
+      const verifyAt = refreshVerifyStage(db, projectRow.id);
+      expect(verifyAt).toBeTruthy();
+
+      const firstItems = db.select().from(inbox).where(eq(inbox.projectId, projectRow.id)).all();
+      expect(firstItems).toHaveLength(1);
+      expect(firstItems[0]?.kind).toBe("approval");
+      expect(firstItems[0]?.link).toBe(`/projects/${projectRow.id}/release`);
+
+      // Calling refreshVerifyStage again once already in Verify must not create another item
+      expect(refreshVerifyStage(db, projectRow.id)).toBe(verifyAt);
+      expect(db.select().from(inbox).where(eq(inbox.projectId, projectRow.id)).all()).toHaveLength(1);
     });
   });
 });

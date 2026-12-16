@@ -9,6 +9,7 @@ const TABS = [
   { slug: "review", label: "Review" },
   { slug: "release", label: "Release gate" },
   { slug: "changes", label: "Change requests" },
+  { slug: "docs", label: "Docs" },
 ] as const;
 
 export function ProjectTabs({ projectId }: { projectId: string }) {

@@ -11,6 +11,7 @@ import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { Readable, Writable } from "node:stream";
 import * as acp from "@agentclientprotocol/sdk";
 import { assertProviderAllowed } from "@daedalus/core/profiles";
+import { parseClaudeRateLimitMeta, type ClaudeRateLimitReading } from "@daedalus/core/usage";
 import { SECRET_NAME } from "./redact.js";
 import { attachRunLog } from "./runlog.js";
 import type { ProviderEntry } from "./registry.js";
@@ -97,7 +98,13 @@ type EventBody =
   | { type: "tool_call"; toolCallId: string; title: string; kind?: string; status?: string }
   | { type: "tool_call_update"; toolCallId: string; title?: string; status?: string }
   | { type: "plan"; entries: { content: string; status: string; priority: string }[] }
-  | { type: "usage"; used: number; size: number; cost?: { amount: number; currency: string } }
+  | {
+      type: "usage";
+      used: number;
+      size: number;
+      cost?: { amount: number; currency: string };
+      claudeRateLimit?: ClaudeRateLimitReading;
+    }
   | { type: "permission"; requestId: string; title: string; toolKind?: string; options: PermissionOption[] }
   | { type: "permission_resolved"; requestId: string; outcome: "selected" | "cancelled"; optionId?: string }
   | { type: "turn_end"; stopReason: string }
@@ -124,6 +131,13 @@ export type SessionManagerOptions = {
   startTimeoutMs?: number;
   /** Where run logs go (T3.6). Omit to keep no logs (tests). */
   runLogDir?: string;
+  /** Called whenever a session emits a usage event (T8.1). */
+  onUsage?: (info: {
+    sessionId: string;
+    providerId: string;
+    projectId: number;
+    event: Extract<AgentEvent, { type: "usage" }>;
+  }) => void;
 };
 
 // A blocklist, not an allowlist (ADR 0010): agents need PATH, nvm, XDG and WSL variables we
@@ -153,6 +167,42 @@ function defaultCheckVersion(provider: ProviderEntry): Promise<string> {
       resolve(found[0]);
     });
   });
+}
+
+export type ProviderVersionCheck = {
+  installedVersion: string | null;
+  versionStatus: "ok" | "mismatch" | "unknown";
+  versionError: string | null;
+};
+
+/**
+ * Checks a provider's installed version against its pinned version in providers.json (T8.3).
+ */
+export async function checkProviderVersion(
+  provider: ProviderEntry,
+  checker: (p: ProviderEntry) => Promise<string> = defaultCheckVersion,
+): Promise<ProviderVersionCheck> {
+  if (provider.command === "npx") {
+    return {
+      installedVersion: provider.version,
+      versionStatus: "ok",
+      versionError: null,
+    };
+  }
+  try {
+    const installedVersion = await checker(provider);
+    return {
+      installedVersion,
+      versionStatus: installedVersion === provider.version ? "ok" : "mismatch",
+      versionError: null,
+    };
+  } catch (err) {
+    return {
+      installedVersion: null,
+      versionStatus: "unknown",
+      versionError: err instanceof Error ? err.message : String(err),
+    };
+  }
 }
 
 // Process groups of every running agent, killed outright if the server exits without
@@ -738,9 +788,17 @@ export class AgentSession {
       case "plan":
         this.emit({ type: "plan", entries: u.entries.map((e) => ({ content: e.content, status: e.status, priority: e.priority })) });
         break;
-      case "usage_update":
-        this.emit({ type: "usage", used: u.used, size: u.size, ...(u.cost ? { cost: { amount: u.cost.amount, currency: u.cost.currency } } : {}) });
+      case "usage_update": {
+        const claudeRateLimit = parseClaudeRateLimitMeta((u as { _meta?: unknown })._meta);
+        this.emit({
+          type: "usage",
+          used: u.used,
+          size: u.size,
+          ...(u.cost ? { cost: { amount: u.cost.amount, currency: u.cost.currency } } : {}),
+          ...(claudeRateLimit ? { claudeRateLimit } : {}),
+        });
         break;
+      }
       case "current_mode_update":
         if (
           isRestrictedPolicy(this.permissionPolicy) &&
@@ -765,7 +823,11 @@ export class SessionManager {
   private readonly changeListeners = new Set<() => void>();
   private starting = 0;
   private readonly versions = new Map<string, Promise<string>>();
-  private readonly opts: Required<Omit<SessionManagerOptions, "providers" | "runLogDir">> & { providers: readonly ProviderEntry[]; runLogDir?: string };
+  private readonly opts: Required<Omit<SessionManagerOptions, "providers" | "runLogDir" | "onUsage">> & {
+    providers: readonly ProviderEntry[];
+    runLogDir?: string;
+    onUsage?: SessionManagerOptions["onUsage"];
+  };
 
   constructor(options: SessionManagerOptions) {
     this.opts = {
@@ -912,6 +974,18 @@ export class SessionManager {
     );
     // Before the session does any I/O, so start-up output and failures are logged too.
     if (this.opts.runLogDir) attachRunLog(session, this.opts.runLogDir);
+    if (this.opts.onUsage) {
+      const onUsage = this.opts.onUsage;
+      session.onEvent((event) => {
+        if (event.type === "usage") {
+          try {
+            onUsage({ sessionId: session.id, providerId: provider.id, projectId: project.id, event });
+          } catch {
+            // Usage listener failures must never crash a running session.
+          }
+        }
+      });
+    }
     try {
       await session.open(folder, this.opts.startTimeoutMs, mcpServers);
     } catch (err) {

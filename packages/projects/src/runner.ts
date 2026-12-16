@@ -25,7 +25,9 @@ import {
   type ExecGitOptions,
   type ExecGitResult,
 } from "@daedalus/git";
+import { buildTaskPrompt } from "@daedalus/core/docs";
 import { assertProviderAllowed, ProfileRuleError } from "@daedalus/core/profiles";
+import { resolveTaskProvider } from "@daedalus/core/usage";
 import {
   NotImplementedError,
   transition as defaultTransition,
@@ -47,7 +49,9 @@ import {
   type CheckResult,
 } from "./check-exec.js";
 import { parsePlanMarkdown } from "./pipeline.js";
-import { readShapingDoc, SHAPING_DOCS } from "./shaping.js";
+import { DocsReadError, readRepoDocSafe } from "./docs.js";
+import { SHAPING_DOCS } from "./shaping.js";
+import { getUsageSnapshot } from "./usage.js";
 
 export class TaskRunnerError extends Error {
   override name = "TaskRunnerError";
@@ -199,7 +203,7 @@ function formatFailedCheckReviewNotes(
   return `${cappedBase}${separator}${FAILED_CHECK_HEADER}\n${checkBody.slice(0, Math.max(0, remaining))}`;
 }
 
-const defaultGitOps: TaskRunnerGitOps = {
+export const defaultGitOps: TaskRunnerGitOps = {
   validateBranchName,
   addWorktree,
   removeWorktree,
@@ -210,7 +214,9 @@ const defaultGitOps: TaskRunnerGitOps = {
   execGit,
 };
 
-const DEFAULT_PROMPT_TEMPLATE = `<!-- Placeholder task prompt until the owner's M7 prompt builder exists. -->
+export const DEFAULT_PROMPT_TEMPLATE = `## Project Guide (AGENTS.md)
+{{AGENTS}}
+
 # Task {{CODE}}: {{TITLE}}
 
 ## Description
@@ -219,11 +225,10 @@ const DEFAULT_PROMPT_TEMPLATE = `<!-- Placeholder task prompt until the owner's 
 ## Check Command
 {{CHECK_COMMAND}}
 
-## Linked Spec Sections
-{{SPEC_LINKS}}
+## Linked Spec Sections (docs/SPEC.md)
+{{SPEC_SECTIONS}}
 
 {{REVIEW_NOTES}}
-Before editing, read \`AGENTS.md\` and the linked sections of \`docs/SPEC.md\` first.
 Edits to source files inside this folder do not need owner approval.
 Running commands and editing docs, agent settings, or \`.env*\` files ask the owner for approval.
 Daedalus runs the check command itself after you finish, so end your turn when the work is done.
@@ -537,15 +542,21 @@ export class TaskRunner {
     let failedInboxInserted = false;
 
     try {
-      // 2. Provider from frozen tag
-      let providerName: string;
-      if (task.tag === "claude") {
-        providerName = "claude";
-      } else if (task.tag === "gemini") {
-        providerName = "antigravity";
-      } else {
+      // 2. Provider from frozen tag + usage/quota limits (T8.1)
+      if (task.tag !== "claude" && task.tag !== "gemini") {
         throw new TaskRunnerError(`Invalid provider tag "${task.tag}"`, 409);
       }
+      const parsedNowMs = Date.parse(this.now());
+      const nowMs = Number.isFinite(parsedNowMs) ? parsedNowMs : Date.now();
+      const providerDecision = resolveTaskProvider({
+        taskTag: task.tag,
+        usage: getUsageSnapshot(this.db),
+        nowMs,
+      });
+      if (!providerDecision.allowed) {
+        throw new TaskRunnerError(providerDecision.reason, 409);
+      }
+      const providerName = providerDecision.provider;
 
       try {
         assertProviderAllowed(project, providerName);
@@ -616,6 +627,22 @@ export class TaskRunner {
 
       runId = insertedRun!.id;
 
+      const readContextDocFromWorktree = (relPath: string): string | null => {
+        try {
+          const res = readRepoDocSafe(worktreeDir, relPath);
+          return res.exists ? res.content : null;
+        } catch (err) {
+          const detail = err instanceof Error ? err.message : String(err);
+          const status = err instanceof DocsReadError ? err.status : 400;
+          throw new TaskRunnerError(`Failed to read ${relPath}: ${detail}`, status);
+        }
+      };
+
+      // Read AGENTS.md and docs/SPEC.md BEFORE starting the session so symlinks,
+      // hardlinks, oversized, or unreadable docs fail the run instead of being treated as missing.
+      const agentsMd = readContextDocFromWorktree("AGENTS.md");
+      const specMd = readContextDocFromWorktree("docs/SPEC.md");
+
       // 5. Start session and send task prompt
       session = await this.sessions.start(
         {
@@ -626,7 +653,7 @@ export class TaskRunner {
         { permissionPolicy: this.permissionPolicyForProvider(providerName) },
       );
 
-      // Build task prompt from static template (placeholder until M7 prompt builder)
+      // Build task prompt using M7 prompt builder with docs read from the task's worktree
       let template = DEFAULT_PROMPT_TEMPLATE;
       if (this.templatePath && existsSync(this.templatePath)) {
         try {
@@ -636,40 +663,41 @@ export class TaskRunner {
         }
       }
 
-      let taskDescription = "";
-      try {
-        const planDoc = readShapingDoc(project.localPath, SHAPING_DOCS.plan);
-        if (planDoc.content) {
-          const parsed = parsePlanMarkdown(planDoc.content);
-          const pt = parsed.tasks.find((t) => t.code === task.code);
-          if (pt?.description) {
-            taskDescription = pt.description;
+      let taskDescription = task.description ?? "";
+      if (!taskDescription.trim()) {
+        try {
+          const planRes = readRepoDocSafe(worktreeDir, SHAPING_DOCS.plan);
+          if (planRes.exists && planRes.content) {
+            const parsed = parsePlanMarkdown(planRes.content);
+            const pt = parsed.tasks.find((t) => t.code === task.code);
+            if (pt?.description) {
+              taskDescription = pt.description;
+            }
           }
+        } catch {
+          // ignore missing/unreadable PLAN.md fallback when task.description is empty
         }
-      } catch {
-        // ignore
       }
-      if (!taskDescription && task.description) {
-        taskDescription = task.description;
-      }
-
-      const specLinks = (task.linkedSpecSections || [])
-        .map((s) => `[[SPEC#${s}]]`)
-        .join(" ");
 
       const reviewNotesText = task.reviewNotes
         ? `## Review Notes\n${task.reviewNotes}\n\n`
-        : "";
+        : null;
 
-      const prompt = template
-        .replaceAll("{{CODE}}", task.code)
-        .replaceAll("{{TITLE}}", task.title)
-        .replaceAll("{{DESCRIPTION}}", taskDescription)
-        .replaceAll("{{CHECK_COMMAND}}", task.checkCommand)
-        .replaceAll("{{SPEC_LINKS}}", specLinks)
-        .replaceAll("{{REVIEW_NOTES}}", reviewNotesText);
+      const promptResult = buildTaskPrompt({
+        task: {
+          code: task.code,
+          title: task.title,
+          description: taskDescription || null,
+          checkCommand: task.checkCommand,
+          linkedSpecSections: task.linkedSpecSections ?? [],
+        },
+        agentsMd,
+        specMd,
+        reviewNotes: reviewNotesText,
+        template,
+      });
 
-      await session.prompt(prompt);
+      await session.prompt(promptResult.prompt);
 
       // 6. When turn ends, run check
       checkRes = await this.checkExecutor(task.checkCommand, worktreeDir, {
@@ -704,14 +732,13 @@ export class TaskRunner {
           { type: "check-passed" },
         );
         finalStatus = passTrans.state.status;
-        this.db
-          .update(tasks)
-          .set({
-            status: passTrans.state.status,
-            attempts: passTrans.state.attempts,
-          })
-          .where(eq(tasks.id, task.id))
-          .run();
+        this.persistAgentInReview(
+          projectId,
+          task.id,
+          task.code,
+          passTrans.state.status,
+          passTrans.state.attempts,
+        );
         terminalStatePersisted = true;
         await session.stop();
         // Keep worktree for review
@@ -775,14 +802,13 @@ export class TaskRunner {
               { type: "check-passed" },
             );
             finalStatus = passTrans.state.status;
-            this.db
-              .update(tasks)
-              .set({
-                status: passTrans.state.status,
-                attempts: passTrans.state.attempts,
-              })
-              .where(eq(tasks.id, task.id))
-              .run();
+            this.persistAgentInReview(
+              projectId,
+              task.id,
+              task.code,
+              passTrans.state.status,
+              passTrans.state.attempts,
+            );
             terminalStatePersisted = true;
             await session.stop();
             // Keep worktree for review
@@ -1359,5 +1385,32 @@ export class TaskRunner {
     } finally {
       this.activeTransitions.delete(runKey);
     }
+  }
+
+  private persistAgentInReview(
+    projectId: number,
+    taskId: number,
+    taskCode: string,
+    status: TaskStatus,
+    attempts: number,
+  ): void {
+    this.db.transaction((tx) => {
+      tx.update(tasks)
+        .set({
+          status,
+          attempts,
+        })
+        .where(eq(tasks.id, taskId))
+        .run();
+      if (status === "in-review") {
+        tx.insert(inbox)
+          .values({
+            projectId,
+            kind: "review",
+            link: `/projects/${projectId}/review#${taskCode}`,
+          })
+          .run();
+      }
+    });
   }
 }

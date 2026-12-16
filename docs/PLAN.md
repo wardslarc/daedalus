@@ -282,11 +282,11 @@ the graph and its warnings. All code by Antigravity: the owner handed over the p
   Pure functions in `packages/core`: parse `[[Doc#Heading]]`, find a heading's section, build a task prompt, and compute backlinks,
   graph and warnings from doc texts and tasks. No file access.
   check: `pnpm --filter @daedalus/core test`
-- [ ] **T7.2 Docs tab and prompt wiring** `[gemini]` — [[SPEC#Docs]] [[SPEC#Task runner]]
+- [x] **T7.2 Docs tab and prompt wiring** `[gemini]` — [[SPEC#Docs]] [[SPEC#Task runner]]
   The runner uses the prompt builder with docs read from the task's worktree. A read-only Docs tab per project: document, backlinks,
   graph (project and per task), warnings.
   check: unit + e2e tests — a task prompt has only its linked sections; a broken link and an unlinked spec section are warned about
-- [ ] **T7.3 Quick switcher and command palette** `[gemini]` — [[SPEC#Docs]]
+- [x] **T7.3 Quick switcher and command palette** `[gemini]` — [[SPEC#Docs]]
   `Ctrl+K` jumps to projects, tasks and docs; `Ctrl+P` runs page actions. Neither opens while typing in a terminal.
   check: e2e — Ctrl+K opens a task and a doc by name with the keyboard only
 
@@ -294,18 +294,18 @@ the graph and its warnings. All code by Antigravity: the owner handed over the p
 
 Done when: the inbox lists what waits on the owner, Claude's limits pause the runner, and a Personal merge needs an explanation.
 
-- [ ] **T8.1 Usage readings and limits** `[gemini]` — [[SPEC#Usage and quota]], ADR 0005
+- [x] **T8.1 Usage readings and limits** `[gemini]` — [[SPEC#Usage and quota]], ADR 0005
   Store Claude's two windows from `usage_update`, the owner's weekly cap, and Antigravity's manual percentage and "used up" mark.
   At the limit no new agent task starts; with Antigravity used up, `[gemini]` tasks run on Claude.
   check: unit tests — a limit reading refuses a new run; used up moves a `[gemini]` task to Claude; a missing reading is "unknown"
-- [ ] **T8.2 Inbox and browser notifications** `[gemini]` — [[SPEC#Inbox]]
+- [x] **T8.2 Inbox and browser notifications** `[gemini]` — [[SPEC#Inbox]]
   The hub's "Needs you" panel lists review, approval, failed check and quota items, opens them and marks them read; browser
   notifications when the owner turns them on.
   check: e2e — a failed check appears, opens its task, and is marked read
-- [ ] **T8.3 Providers & usage screen** `[gemini]` — [[SPEC#Providers]] [[SPEC#Usage and quota]]
+- [x] **T8.3 Providers & usage screen** `[gemini]` — [[SPEC#Providers]] [[SPEC#Usage and quota]]
   Pinned and installed versions, permission status, roles and profiles, usage meters, and the manual Antigravity fields.
   check: e2e — the manual percentage is saved and shown with its time; a version mismatch is shown
-- [ ] **T8.4 Learning mode** `[gemini]` — [[SPEC#Learning mode]]
+- [x] **T8.4 Learning mode** `[gemini]` — [[SPEC#Learning mode]]
   On Personal projects, Approve needs the owner's short explanation of the change, stored with the task and the reviewed commit.
   check: unit + e2e tests — Approve is refused without it on Personal and unaffected on Work and Client
 

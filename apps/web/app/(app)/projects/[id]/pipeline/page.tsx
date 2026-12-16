@@ -1,8 +1,8 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
-import { useParams } from "next/navigation";
+import { useParams, useSearchParams } from "next/navigation";
 import { ProjectTabs } from "../../../../components/project-tabs";
 import { postJson } from "../../../../csrf-fetch";
 import type { PipelineStage, ProjectPipelineInfo } from "../../../../../src/services";
@@ -26,9 +26,10 @@ const COLUMNS = [
   { id: "done", label: "Done" },
 ] as const;
 
-export default function PipelinePage() {
+function PipelineContent() {
   const params = useParams();
   const id = (params?.id as string) ?? "";
+  const searchParams = useSearchParams();
 
   const [data, setData] = useState<ProjectPipelineInfo | null>(null);
   const [loading, setLoading] = useState(true);
@@ -38,6 +39,7 @@ export default function PipelinePage() {
   const [busyAction, setBusyAction] = useState<{ code: string; kind: string } | null>(null);
   const [confirmingCode, setConfirmingCode] = useState<string | null>(null);
   const [selectedMilestone, setSelectedMilestone] = useState<string>("all");
+  const [hashTask, setHashTask] = useState<string>("");
 
   const loadPipeline = useCallback(async () => {
     if (!id) return;
@@ -62,6 +64,47 @@ export default function PipelinePage() {
   useEffect(() => {
     loadPipeline();
   }, [loadPipeline]);
+
+  useEffect(() => {
+    const onSynced = () => {
+      void loadPipeline();
+    };
+    window.addEventListener("daedalus:pipeline-synced", onSynced);
+    return () => window.removeEventListener("daedalus:pipeline-synced", onSynced);
+  }, [loadPipeline]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const readHash = () => {
+      let next = "";
+      if (window.location.hash.length > 1) {
+        try {
+          next = decodeURIComponent(window.location.hash.slice(1)).trim();
+        } catch {
+          next = window.location.hash.slice(1).trim();
+        }
+      }
+      setHashTask(next);
+    };
+    readHash();
+    window.addEventListener("hashchange", readHash);
+    window.addEventListener("popstate", readHash);
+    return () => {
+      window.removeEventListener("hashchange", readHash);
+      window.removeEventListener("popstate", readHash);
+    };
+  }, [searchParams]);
+
+  const queryTask = searchParams.get("task")?.trim() ?? "";
+  const highlightedTaskCode = queryTask || hashTask || null;
+
+  useEffect(() => {
+    if (!highlightedTaskCode || !data || typeof document === "undefined") return;
+    const el = document.querySelector(`[data-testid="task-card-${CSS.escape(highlightedTaskCode)}"]`);
+    if (el) {
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }, [highlightedTaskCode, data]);
 
   const handleSync = async () => {
     if (!id || isSyncing) return;
@@ -317,8 +360,9 @@ export default function PipelinePage() {
                       {colTasks.map((task) => (
                         <div
                           key={task.id}
-                          className="pipeline-card"
+                          className={`pipeline-card ${highlightedTaskCode === task.code ? "pipeline-card-highlighted" : ""}`}
                           data-testid={`task-card-${task.code}`}
+                          data-highlighted={highlightedTaskCode === task.code ? "true" : undefined}
                         >
                           <div className="pipeline-card-header">
                             <span className="pipeline-card-code">{task.code}</span>
@@ -572,5 +616,13 @@ export default function PipelinePage() {
         </div>
       )}
     </>
+  );
+}
+
+export default function PipelinePage() {
+  return (
+    <Suspense fallback={null}>
+      <PipelineContent />
+    </Suspense>
   );
 }

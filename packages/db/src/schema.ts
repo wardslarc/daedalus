@@ -77,6 +77,8 @@ export const tasks = sqliteTable(
     reviewNotes: text("review_notes"),
     description: text("description"),
     changeRequestId: integer("change_request_id"),
+    learningExplanation: text("learning_explanation"),
+    learningCommitSha: text("learning_commit_sha"),
     createdAt: text("created_at")
       .notNull()
       .default(sql`(CURRENT_TIMESTAMP)`),
@@ -1093,6 +1095,26 @@ export const sectestFindings = sqliteTable(
     ),
   ],
 );
+
+export const providerQuota = sqliteTable("provider_quota", {
+  providerName: text("provider_name").primaryKey(),
+  claudeFiveHourUtil: real("claude_five_hour_util"),
+  claudeFiveHourResetsAt: integer("claude_five_hour_resets_at"),
+  claudeFiveHourStatus: text("claude_five_hour_status"),
+  claudeSevenDayUtil: real("claude_seven_day_util"),
+  claudeSevenDayResetsAt: integer("claude_seven_day_resets_at"),
+  claudeSevenDayStatus: text("claude_seven_day_status"),
+  claudeOverageStatus: text("claude_overage_status"),
+  claudeReadAt: text("claude_read_at"),
+  claudeWeeklyCapPct: integer("claude_weekly_cap_pct"),
+  agManualPct: integer("ag_manual_pct"),
+  agUsedUp: integer("ag_used_up", { mode: "boolean" }).notNull().default(false),
+  agUpdatedAt: text("ag_updated_at"),
+  lastWarnedKey: text("last_warned_key"),
+  updatedAt: text("updated_at")
+    .notNull()
+    .default(sql`(CURRENT_TIMESTAMP)`),
+});
 
 
 

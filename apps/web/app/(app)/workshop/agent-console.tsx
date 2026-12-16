@@ -311,6 +311,7 @@ export function AgentConsole({
         isWaiting ? " console-waiting" : ""
       }`}
       aria-label={ariaLabel}
+      data-terminal-surface="true"
     >
       {/* Reconnect Banner */}
       {isReconnecting && (

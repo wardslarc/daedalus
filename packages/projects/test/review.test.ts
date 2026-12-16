@@ -452,6 +452,7 @@ describe("Review center (T6.1, SPEC#Review)", () => {
     const headSha15 = git(repoDir, "rev-parse", "daedalus/t1.5");
     const res = await approve(db, projectRow, "T1.5", headSha15, {
       dataDir,
+      explanation: "Adds feature.txt for v1.0",
       transition: mockTransition,
     });
 
@@ -530,6 +531,7 @@ describe("Review center (T6.1, SPEC#Review)", () => {
     await expect(
       approveTask(db, projectRow, "T1.6", headSha16, {
         dataDir,
+        explanation: "Conflict test",
         transition: () => ({ state: { status: "done", attempts: 1 }, inbox: null }),
       }),
     ).rejects.toMatchObject({
@@ -703,6 +705,7 @@ describe("Review center (T6.1, SPEC#Review)", () => {
     await expect(
       approveTask(db, projectRow, "T1.9", headSha19, {
         dataDir,
+        explanation: "Transition test",
         transition: throwingTransition,
       }),
     ).rejects.toMatchObject({
@@ -2169,6 +2172,7 @@ describe("Review center (T6.1, SPEC#Review)", () => {
 
     const res = await approveTask(db, projectRow, "T-MERGE-SHA", reviewedSha, {
       dataDir,
+      explanation: "Reviewed exact SHA",
       gitOps: injectedGitOps,
       transition: () => ({ state: { status: "done", attempts: 1 }, inbox: null }),
     });
@@ -2450,5 +2454,78 @@ describe("Review center (T6.1, SPEC#Review)", () => {
     const checkGate = review.gates.find((g) => g.id === "check");
     expect(checkGate?.status).toBe("blocked");
     expect(checkGate?.items).toContain("Check result missing");
+  });
+
+  it("T8.4 learning mode: Personal requires explanation and stores it with reviewed commit; Work/Client do not", async () => {
+    const setupTask = (code: string, branchName: string) => {
+      git(repoDir, "checkout", "daedalus/release-v1.0");
+      git(repoDir, "checkout", "-b", branchName);
+      writeFileSync(join(repoDir, `${code}.txt`), `content for ${code}\n`, "utf8");
+      git(repoDir, "add", ".");
+      git(repoDir, "commit", "-m", `commit ${code}`);
+      git(repoDir, "checkout", "main");
+
+      const [t] = db
+        .insert(tasks)
+        .values({
+          projectId: projectRow.id,
+          code,
+          title: `Task ${code}`,
+          status: "in-review",
+          branch: branchName,
+        })
+        .returning()
+        .all();
+
+      db.insert(runs)
+        .values({
+          taskId: t!.id,
+          providerId: providerRow.id,
+          role: "implement",
+          checkExitCode: 0,
+          checkOutput: "ok",
+          exitStatus: 0,
+        })
+        .run();
+
+      return t!;
+    };
+
+    const tPersonal = setupTask("T-LEARN-P", "daedalus/t-learn-p");
+    const rPersonal = await getReview(db, projectRow, "T-LEARN-P", { dataDir });
+    expect(rPersonal.requiresExplanation).toBe(true);
+    const xrP = rPersonal.gates.find((g) => g.id === "cross-review");
+    if (xrP && xrP.status === "needs-ack") {
+      await ackGate(db, projectRow, "T-LEARN-P", "cross-review", "ack", rPersonal.headSha!, xrP.fingerprint);
+    }
+
+    // Refused without explanation
+    await expect(
+      approveTask(db, projectRow, "T-LEARN-P", rPersonal.headSha!, { dataDir }),
+    ).rejects.toMatchObject({ status: 400 });
+    expect(db.select().from(tasks).where(eq(tasks.id, tPersonal.id)).get()?.status).toBe("in-review");
+
+    // Approved with explanation -> stores explanation and reviewed commit SHA
+    const approvedP = await approveTask(db, projectRow, "T-LEARN-P", rPersonal.headSha!, {
+      dataDir,
+      explanation: "Verified the new module handles edge cases cleanly.",
+    });
+    expect(approvedP.status).toBe("done");
+    const updatedP = db.select().from(tasks).where(eq(tasks.id, tPersonal.id)).get()!;
+    expect(updatedP.learningExplanation).toBe("Verified the new module handles edge cases cleanly.");
+    expect(updatedP.learningCommitSha).toBe(rPersonal.headSha);
+
+    // Client profile -> requiresExplanation is false and approve succeeds without explanation
+    const clientProject = { ...projectRow, profile: "client" as const };
+    const tClient = setupTask("T-LEARN-C", "daedalus/t-learn-c");
+    const rClient = await getReview(db, clientProject, "T-LEARN-C", { dataDir });
+    expect(rClient.requiresExplanation).toBe(false);
+    const xrC = rClient.gates.find((g) => g.id === "cross-review");
+    if (xrC && xrC.status === "needs-ack") {
+      await ackGate(db, clientProject, "T-LEARN-C", "cross-review", "ack", rClient.headSha!, xrC.fingerprint);
+    }
+    const approvedC = await approveTask(db, clientProject, "T-LEARN-C", rClient.headSha!, { dataDir });
+    expect(approvedC.status).toBe("done");
+    expect(db.select().from(tasks).where(eq(tasks.id, tClient.id)).get()?.learningExplanation).toBeNull();
   });
 });

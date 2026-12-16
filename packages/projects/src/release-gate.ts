@@ -16,12 +16,13 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, relative } from "node:path";
-import { and, desc, eq, inArray } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull } from "drizzle-orm";
 import type { DaedalusDb } from "@daedalus/db";
 import {
   changeRequests,
   gateFindings,
   gateRuns,
+  inbox,
   projects,
   releases,
   sectestFindings,
@@ -338,81 +339,106 @@ export async function defaultAuditRunner(
  * Never clears it.
  */
 export function refreshVerifyStage(db: DaedalusDb, projectId: number): string | null {
-  const shaping = db
-    .select()
-    .from(shapingState)
-    .where(eq(shapingState.projectId, projectId))
-    .get();
+  return db.transaction((tx) => {
+    const shaping = tx
+      .select()
+      .from(shapingState)
+      .where(eq(shapingState.projectId, projectId))
+      .get();
 
-  if (!shaping || !shaping.activeMilestoneFrozen) {
-    return null;
-  }
+    if (!shaping || !shaping.activeMilestoneFrozen) {
+      return null;
+    }
 
-  if (shaping.activeMilestoneVerifyStartedAt) {
-    return shaping.activeMilestoneVerifyStartedAt;
-  }
+    if (shaping.activeMilestoneVerifyStartedAt) {
+      return shaping.activeMilestoneVerifyStartedAt;
+    }
 
-  const activeVer = shaping.activeMilestoneVersion?.toLowerCase();
-  const activeCode = shaping.activeMilestoneCode?.toLowerCase();
+    const activeVer = shaping.activeMilestoneVersion?.toLowerCase();
+    const activeCode = shaping.activeMilestoneCode?.toLowerCase();
 
-  const allTasks = db
-    .select()
-    .from(tasks)
-    .where(eq(tasks.projectId, projectId))
-    .all();
-
-  const frozenMilestoneTasks = allTasks.filter((t) => {
-    if (!t.frozenAt) return false;
-    const taskMilestone = t.milestoneCode?.toLowerCase();
-    return Boolean(
-      taskMilestone &&
-        ((activeVer && taskMilestone === activeVer) ||
-          (activeCode && taskMilestone === activeCode)),
-    );
-  });
-
-  if (frozenMilestoneTasks.length === 0) {
-    return null;
-  }
-
-  const allDone = frozenMilestoneTasks.every((t) => t.status === "done");
-  if (!allDone) {
-    return null;
-  }
-
-  // Do not start Verify while the active release has an accepted-current CR with no tasks yet;
-  // otherwise addChangeRequestTask would refuse and the CR could never reach 'applied'.
-  if (shaping.activeMilestoneVersion) {
-    const acceptedCurrentCrs = db
-      .select({ id: changeRequests.id })
-      .from(changeRequests)
-      .where(
-        and(
-          eq(changeRequests.projectId, projectId),
-          eq(changeRequests.releaseVersion, shaping.activeMilestoneVersion),
-          eq(changeRequests.status, "accepted-current"),
-        ),
-      )
+    const allTasks = tx
+      .select()
+      .from(tasks)
+      .where(eq(tasks.projectId, projectId))
       .all();
 
-    if (acceptedCurrentCrs.length > 0) {
-      const taskCrIds = new Set(
-        frozenMilestoneTasks
-          .map((t) => t.changeRequestId)
-          .filter((id): id is number => id !== null),
+    const frozenMilestoneTasks = allTasks.filter((t) => {
+      if (!t.frozenAt) return false;
+      const taskMilestone = t.milestoneCode?.toLowerCase();
+      return Boolean(
+        taskMilestone &&
+          ((activeVer && taskMilestone === activeVer) ||
+            (activeCode && taskMilestone === activeCode)),
       );
-      if (acceptedCurrentCrs.some((cr) => !taskCrIds.has(cr.id))) {
-        return null;
+    });
+
+    if (frozenMilestoneTasks.length === 0) {
+      return null;
+    }
+
+    const allDone = frozenMilestoneTasks.every((t) => t.status === "done");
+    if (!allDone) {
+      return null;
+    }
+
+    // Do not start Verify while the active release has an accepted-current CR with no tasks yet;
+    // otherwise addChangeRequestTask would refuse and the CR could never reach 'applied'.
+    if (shaping.activeMilestoneVersion) {
+      const acceptedCurrentCrs = tx
+        .select({ id: changeRequests.id })
+        .from(changeRequests)
+        .where(
+          and(
+            eq(changeRequests.projectId, projectId),
+            eq(changeRequests.releaseVersion, shaping.activeMilestoneVersion),
+            eq(changeRequests.status, "accepted-current"),
+          ),
+        )
+        .all();
+
+      if (acceptedCurrentCrs.length > 0) {
+        const taskCrIds = new Set(
+          frozenMilestoneTasks
+            .map((t) => t.changeRequestId)
+            .filter((id): id is number => id !== null),
+        );
+        if (acceptedCurrentCrs.some((cr) => !taskCrIds.has(cr.id))) {
+          return null;
+        }
       }
     }
-  }
 
-  const now = new Date().toISOString();
-  db.update(shapingState)
-    .set({ activeMilestoneVerifyStartedAt: now })
-    .where(eq(shapingState.projectId, projectId))
-    .run();
-  return now;
+    const now = new Date().toISOString();
+    const updated = tx
+      .update(shapingState)
+      .set({ activeMilestoneVerifyStartedAt: now })
+      .where(
+        and(
+          eq(shapingState.projectId, projectId),
+          isNull(shapingState.activeMilestoneVerifyStartedAt),
+        ),
+      )
+      .run();
+
+    if (updated.changes > 0) {
+      tx.insert(inbox)
+        .values({
+          projectId,
+          kind: "approval",
+          link: `/projects/${projectId}/release`,
+        })
+        .run();
+      return now;
+    }
+
+    const current = tx
+      .select({ verifyStartedAt: shapingState.activeMilestoneVerifyStartedAt })
+      .from(shapingState)
+      .where(eq(shapingState.projectId, projectId))
+      .get();
+    return current?.verifyStartedAt ?? now;
+  });
 }
 
 /**

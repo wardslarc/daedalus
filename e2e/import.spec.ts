@@ -25,6 +25,7 @@ async function login(page: Page) {
   await page.getByLabel("Password").fill(E2E_PASSWORD);
   await page.getByRole("button", { name: "Sign in" }).click();
   await expect(page).toHaveURL(/\/projects$/);
+  await page.locator("header.main-header[data-hydrated='true']").waitFor();
 }
 
 /** POST JSON from the page, with the CSRF header the server requires. */

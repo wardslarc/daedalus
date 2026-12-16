@@ -1,7 +1,17 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import {
@@ -23,7 +33,13 @@ import {
   type Transition,
 } from "@daedalus/core/task-state";
 import type { PermissionPolicy, ProviderEntry, SessionProject } from "@daedalus/providers";
-import { TaskRunner, TaskRunnerError, type TaskRunnerGitOps } from "../src/runner.js";
+import {
+  DEFAULT_PROMPT_TEMPLATE,
+  defaultGitOps,
+  TaskRunner,
+  TaskRunnerError,
+  type TaskRunnerGitOps,
+} from "../src/runner.js";
 import type { CheckResult } from "../src/check-exec.js";
 import { ackGate, approveTask, getReview } from "../src/review.js";
 
@@ -1427,7 +1443,15 @@ describe("TaskRunner (T5.4 daily use, owner tasks, recovery)", () => {
     const t41AfterFail = db.select().from(tasks).where(eq(tasks.id, t41.id)).get()!;
     expect(t41AfterFail.status).toBe("running");
     expect(t41AfterFail.attempts).toBe(1);
-    expect(db.select().from(inbox).where(eq(inbox.projectId, projectId)).all()).toHaveLength(0);
+    // Only T4.3's agent review item exists; failed owner check must not add a failed_check item
+    expect(
+      db
+        .select()
+        .from(inbox)
+        .where(eq(inbox.projectId, projectId))
+        .all()
+        .map((row) => ({ kind: row.kind, link: row.link })),
+    ).toEqual([{ kind: "review", link: `/projects/${projectId}/review#T4.3` }]);
     const failRun = db.select().from(runs).where(eq(runs.taskId, t41.id)).all();
     expect(failRun).toHaveLength(1);
     expect(failRun[0]?.providerId).toBeNull();
@@ -1448,6 +1472,8 @@ describe("TaskRunner (T5.4 daily use, owner tasks, recovery)", () => {
     expect(passCheck.ok).toBe(true);
     expect(passCheck.status).toBe("in-review");
     expect(passCheck.commitSha).toMatch(/^[0-9a-f]{40}$/);
+    // Owner task reaching in-review must NOT create a review inbox item
+    expect(db.select().from(inbox).where(eq(inbox.projectId, projectId)).all()).toHaveLength(1);
 
     const projRow = db.select().from(projects).where(eq(projects.id, projectId)).get()!;
     const reviewData = await getReview(db, projRow, "T4.1", { dataDir });
@@ -1458,10 +1484,252 @@ describe("TaskRunner (T5.4 daily use, owner tasks, recovery)", () => {
       }
     }
 
-    const approved = await approveTask(db, projRow, "T4.1", passCheck.commitSha!, { dataDir });
+    const approved = await approveTask(db, projRow, "T4.1", passCheck.commitSha!, {
+      dataDir,
+      explanation: "Added owner-work.txt",
+    });
     expect(approved.status).toBe("done");
     expect(db.select().from(tasks).where(eq(tasks.id, t41.id)).get()?.status).toBe("done");
     const releaseShow = gitCmd(repoDir, "show", "daedalus/release-v1.0:owner-work.txt");
     expect(releaseShow).toBe("done by owner");
+  });
+
+  it("embeds AGENTS.md and ONLY linked spec sections read from the task worktree (T7.2)", async () => {
+    writeFileSync(join(repoDir, "AGENTS.md"), "# Worktree Guide\nMain branch agents\n", "utf8");
+    mkdirSync(join(repoDir, "docs"), { recursive: true });
+    writeFileSync(
+      join(repoDir, "docs", "SPEC.md"),
+      [
+        "# Spec",
+        "",
+        "## Auth Flow",
+        "Use argon2 for passwords.",
+        "",
+        "## Secret Billing",
+        "NEVER_INCLUDE_UNLINKED_BILLING_SECTION",
+      ].join("\n"),
+      "utf8",
+    );
+    gitCmd(repoDir, "add", ".");
+    gitCmd(repoDir, "commit", "-m", "add AGENTS and SPEC");
+
+    // Recreate release branch from updated main so worktree gets AGENTS.md and SPEC.md
+    gitCmd(repoDir, "branch", "-f", "daedalus/release-v1.0", "main");
+
+    db.insert(tasks)
+      .values({
+        projectId,
+        code: "T7.2-prompt",
+        title: "Implement auth",
+        tag: "claude",
+        checkCommand: "true",
+        status: "queued",
+        milestoneCode: "M1",
+        linkedSpecSections: ["Auth Flow"],
+        frozenAt: new Date().toISOString(),
+      })
+      .run();
+
+    const runner = new TaskRunner({
+      db,
+      dataDir,
+      sessions: fakeSessions,
+      runCheck: async () => ({ ok: true, exitCode: 0, timedOut: false, output: "ok" }),
+    });
+
+    await runner.runTask(projectId, "T7.2-prompt");
+
+    const prompt = fakeSessions.startedSessions[0]?.prompts[0] ?? "";
+    expect(prompt).toContain("# Worktree Guide");
+    expect(prompt).toContain("Use argon2 for passwords.");
+    expect(prompt).not.toContain("NEVER_INCLUDE_UNLINKED_BILLING_SECTION");
+  });
+
+  it("creates a review inbox item when an agent task reaches in-review after retry", async () => {
+    db.insert(tasks)
+      .values({
+        projectId,
+        code: "T1.retry-inbox",
+        title: "Retry creates review inbox item",
+        tag: "claude",
+        checkCommand: "true",
+        status: "queued",
+        milestoneCode: "M1",
+        frozenAt: new Date().toISOString(),
+      })
+      .run();
+
+    let calls = 0;
+    const runner = new TaskRunner({
+      db,
+      dataDir,
+      sessions: fakeSessions,
+      runCheck: async () => {
+        calls += 1;
+        return calls === 1
+          ? { ok: false, exitCode: 1, timedOut: false, output: "first try failed" }
+          : { ok: true, exitCode: 0, timedOut: false, output: "retry passed" };
+      },
+    });
+
+    const res = await runner.runTask(projectId, "T1.retry-inbox");
+    expect(res.ok).toBe(true);
+    expect(res.status).toBe("in-review");
+
+    const items = db.select().from(inbox).where(eq(inbox.projectId, projectId)).all();
+    expect(items.map((i) => ({ kind: i.kind, link: i.link }))).toEqual([
+      { kind: "review", link: `/projects/${projectId}/review#T1.retry-inbox` },
+    ]);
+  });
+
+  it("keeps DEFAULT_PROMPT_TEMPLATE identical to apps/web/src/runner/task-prompt.md", () => {
+    const thisDir = dirname(fileURLToPath(import.meta.url));
+    const webPromptPath = resolve(thisDir, "../../../apps/web/src/runner/task-prompt.md");
+    expect(DEFAULT_PROMPT_TEMPLATE).toBe(readFileSync(webPromptPath, "utf8"));
+  });
+
+  it("prefers frozen task.description over docs/PLAN.md and falls back to PLAN.md when empty", async () => {
+    mkdirSync(join(repoDir, "docs"), { recursive: true });
+    writeFileSync(
+      join(repoDir, "docs", "PLAN.md"),
+      [
+        "# Plan",
+        "",
+        "## M1 — v1.0",
+        "- [ ] **T9.1 Frozen** `[claude]` — [[SPEC#Overview]]",
+        "  PLAN_SHOULD_NOT_OVERRIDE_FROZEN",
+        "  check: `true`",
+        "- [ ] **T9.2 Fallback** `[claude]` — [[SPEC#Overview]]",
+        "  Description from PLAN.md fallback.",
+        "  check: `true`",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    gitCmd(repoDir, "add", ".");
+    gitCmd(repoDir, "commit", "-m", "add plan");
+    gitCmd(repoDir, "branch", "-f", "daedalus/release-v1.0", "main");
+
+    db.insert(tasks)
+      .values([
+        {
+          projectId,
+          code: "T9.1",
+          title: "Frozen desc wins",
+          description: "Frozen DB description wins.",
+          tag: "claude",
+          checkCommand: "true",
+          status: "queued",
+          milestoneCode: "M1",
+          frozenAt: new Date().toISOString(),
+        },
+        {
+          projectId,
+          code: "T9.2",
+          title: "Fallback desc",
+          description: "",
+          tag: "claude",
+          checkCommand: "true",
+          status: "queued",
+          milestoneCode: "M1",
+          frozenAt: new Date().toISOString(),
+        },
+      ])
+      .run();
+
+    const runner = new TaskRunner({
+      db,
+      dataDir,
+      sessions: fakeSessions,
+      runCheck: async () => ({ ok: true, exitCode: 0, timedOut: false, output: "ok" }),
+    });
+
+    await runner.runTask(projectId, "T9.1");
+    const prompt1 = fakeSessions.startedSessions[0]?.prompts[0] ?? "";
+    expect(prompt1).toContain("Frozen DB description wins.");
+    expect(prompt1).not.toContain("PLAN_SHOULD_NOT_OVERRIDE_FROZEN");
+
+    await runner.runTask(projectId, "T9.2");
+    const prompt2 = fakeSessions.startedSessions[1]?.prompts[0] ?? "";
+    expect(prompt2).toContain("Description from PLAN.md fallback.");
+  });
+
+  it("fails before starting a session when AGENTS.md or docs/SPEC.md is a symlink, hard link, oversized, or unreadable", async () => {
+    const cases: Array<{
+      code: string;
+      relPath: string;
+      mutateWorktree: (worktreeDir: string) => void;
+      expectedMsg: RegExp;
+    }> = [
+      {
+        code: "T8-sym",
+        relPath: "AGENTS.md",
+        mutateWorktree: (wt) => {
+          writeFileSync(join(wt, "real.md"), "secret", "utf8");
+          symlinkSync(join(wt, "real.md"), join(wt, "AGENTS.md"));
+        },
+        expectedMsg: /AGENTS\.md.*Symlink/i,
+      },
+      {
+        code: "T8-hard",
+        relPath: "docs/SPEC.md",
+        mutateWorktree: (wt) => {
+          mkdirSync(join(wt, "docs"), { recursive: true });
+          writeFileSync(join(wt, "target.md"), "hard", "utf8");
+          linkSync(join(wt, "target.md"), join(wt, "docs", "SPEC.md"));
+        },
+        expectedMsg: /docs\/SPEC\.md.*Hardlink/i,
+      },
+      {
+        code: "T8-big",
+        relPath: "AGENTS.md",
+        mutateWorktree: (wt) => {
+          writeFileSync(join(wt, "AGENTS.md"), "x".repeat(600 * 1024), "utf8");
+        },
+        expectedMsg: /AGENTS\.md.*maximum allowed size/i,
+      },
+      {
+        code: "T8-unreadable",
+        relPath: "docs/SPEC.md",
+        mutateWorktree: (wt) => {
+          mkdirSync(join(wt, "docs"), { recursive: true });
+          mkdirSync(join(wt, "docs", "SPEC.md"), { recursive: true });
+        },
+        expectedMsg: /docs\/SPEC\.md.*not a regular file/i,
+      },
+    ];
+
+    for (const c of cases) {
+      db.insert(tasks)
+        .values({
+          projectId,
+          code: c.code,
+          title: `Bad doc ${c.code}`,
+          tag: "claude",
+          checkCommand: "true",
+          status: "queued",
+          milestoneCode: "M1",
+          frozenAt: new Date().toISOString(),
+        })
+        .run();
+
+      const runner = new TaskRunner({
+        db,
+        dataDir,
+        sessions: fakeSessions,
+        git: {
+          ...defaultGitOps,
+          addWorktree: async (repo, wt, opts) => {
+            await defaultGitOps.addWorktree(repo, wt, opts);
+            c.mutateWorktree(wt);
+          },
+        },
+        runCheck: async () => ({ ok: true, exitCode: 0, timedOut: false, output: "ok" }),
+      });
+
+      await expect(runner.runTask(projectId, c.code)).rejects.toThrow(c.expectedMsg);
+    }
+
+    expect(fakeSessions.startedSessions).toHaveLength(0);
   });
 });

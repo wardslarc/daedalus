@@ -25,8 +25,15 @@ export async function POST(
     if (!/^[0-9a-f]{40}$/i.test(headSha)) {
       throw new HttpError(400, "Valid 40-character hex headSha is required.");
     }
+    let explanation: string | undefined;
+    if ("explanation" in body && body.explanation !== null && body.explanation !== undefined) {
+      if (typeof body.explanation !== "string") {
+        throw new HttpError(400, "explanation must be a string.");
+      }
+      explanation = body.explanation;
+    }
 
-    const result = await getServices().approveTask(Number(id), code, headSha);
+    const result = await getServices().approveTask(Number(id), code, headSha, explanation);
     return jsonResponse(200, { ok: true, ...result });
   } catch (err) {
     return toErrorResponse(err);

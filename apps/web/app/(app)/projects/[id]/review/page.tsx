@@ -42,6 +42,7 @@ export default function ReviewPage() {
 
   // Approve state
   const [approveSubmitting, setApproveSubmitting] = useState(false);
+  const [explanation, setExplanation] = useState("");
 
   // Gate acknowledgement states: gateId -> note
   const [ackNotes, setAckNotes] = useState<Record<string, string>>({});
@@ -115,6 +116,7 @@ export default function ReviewPage() {
       setSendBackOpen(false);
       setSendBackNotes("");
       setDiscardStep("idle");
+      setExplanation("");
       void loadReview(selectedCode);
     }
   }, [selectedCode, loadReview]);
@@ -136,6 +138,7 @@ export default function ReviewPage() {
       setActionSuccess(null);
       const res = await postJson(`/api/projects/${id}/review/${selectedCode}/approve`, {
         headSha: review?.headSha,
+        ...(review?.requiresExplanation ? { explanation } : {}),
       });
       const body = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string; sha?: string };
       if (!res.ok) {
@@ -271,7 +274,8 @@ export default function ReviewPage() {
   // Check locking conditions for Approve button
   const blockedGate = review?.gates.find((g) => g.status === "blocked");
   const unackedGate = review?.gates.find((g) => g.status === "needs-ack" && !g.ack);
-  const isApproveLocked = Boolean(blockedGate || unackedGate || !review?.headSha);
+  const missingExplanation = Boolean(review?.requiresExplanation && explanation.trim().length === 0);
+  const isApproveLocked = Boolean(blockedGate || unackedGate || !review?.headSha || missingExplanation);
   let lockReason = "";
   if (!review?.headSha) {
     lockReason = "Locked: task head commit cannot be resolved.";
@@ -279,6 +283,8 @@ export default function ReviewPage() {
     lockReason = `Locked: gate '${blockedGate.id}' is blocked (${blockedGate.items.join(", ") || "check failed"}).`;
   } else if (unackedGate) {
     lockReason = `Locked: gate '${unackedGate.id}' requires acknowledgement before approval.`;
+  } else if (missingExplanation) {
+    lockReason = "Write a short explanation of this change before approving (Personal learning mode).";
   }
 
   const crossReview = review?.crossReview;
@@ -663,6 +669,23 @@ export default function ReviewPage() {
                 </div>
 
                 {/* 6. Review Actions */}
+                {review.requiresExplanation && (
+                  <div className="review-learning-box">
+                    <label htmlFor="review-learning-explanation" className="review-learning-label">
+                      Explain this change (Personal learning mode)
+                    </label>
+                    <textarea
+                      id="review-learning-explanation"
+                      className="review-learning-textarea"
+                      rows={3}
+                      maxLength={2000}
+                      placeholder="Briefly explain what this change does and why..."
+                      value={explanation}
+                      onChange={(e) => setExplanation(e.target.value)}
+                    />
+                  </div>
+                )}
+
                 <div className="review-actions-bar">
                   <div className="review-action-group">
                     <button

@@ -20,6 +20,10 @@
     "./docs": {
       "import": "./src/docs.ts",
       "types": "./src/docs.ts"
+    },
+    "./usage": {
+      "import": "./src/usage.ts",
+      "types": "./src/usage.ts"
     }
   },
   "scripts": {

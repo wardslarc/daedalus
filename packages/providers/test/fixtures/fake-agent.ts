@@ -173,7 +173,24 @@ const app = acp
     if (startupNoise) {
       await client.notify(acp.methods.client.session.update, {
         sessionId,
-        update: { sessionUpdate: "usage_update", used: 1200, size: 200000 },
+        update: {
+          sessionUpdate: "usage_update",
+          used: 1200,
+          size: 200000,
+          ...(process.env.FAKE_AGENT_RATE_LIMIT === "1"
+            ? {
+                _meta: {
+                  "_claude/rateLimit": {
+                    overageStatus: "allowed",
+                    unifiedWindows: {
+                      five_hour: { utilization: 0.42, resetsAt: 1900000000, status: "allowed" },
+                      seven_day: { utilization: 0.66, resetsAt: 1900500000, status: "allowed" },
+                    },
+                  },
+                },
+              }
+            : {}),
+        },
       });
     }
     if (process.env.FAKE_AGENT_NO_MODES === "1") {

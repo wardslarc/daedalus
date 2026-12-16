@@ -119,6 +119,7 @@ export function TerminalConsole({
     <section
       className="workshop-console console-terminal"
       aria-label={`Terminal on ${terminal.projectName}`}
+      data-terminal-surface="true"
     >
       <div className="console-header">
         <div className="console-header-left">

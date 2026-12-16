@@ -7,7 +7,19 @@ export * from "./merge-kit.js";
 export * from "./shaping.js";
 export * from "./pipeline.js";
 export * from "./check-exec.js";
-export * from "./runner.js";
+export {
+  TaskRunnerError,
+  DEFAULT_PROMPT_TEMPLATE,
+  TaskRunner,
+  type TaskRunnerSession,
+  type TaskRunnerSessions,
+  type TaskRunnerGitOps,
+  type TaskRunnerOptions,
+  type RunTaskResult,
+  type StartOwnerTaskResult,
+  type CheckOwnerTaskResult,
+  type RequeueTaskResult,
+} from "./runner.js";
 export * from "./review.js";
 export {
   buildReviewPrompt,
@@ -42,6 +54,9 @@ export * from "./sectest/proof.js";
 export * from "./sectest/tools-server.js";
 export * from "./sectest/runs.js";
 export * from "./sectest/orchestrator.js";
+export * from "./docs.js";
+export * from "./usage.js";
+export * from "./inbox.js";
 
 
 

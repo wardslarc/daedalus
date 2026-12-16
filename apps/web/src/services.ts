@@ -6,9 +6,10 @@
  * survives Next's dev reloads).
  */
 import type { DaedalusDb, gateFindings, projects, releases, SectestBudgets, sectestRuns, tasks, uatAppConfig, uatItems, uatMarks, uatReplayRuns, uatScripts, uatSessions, visualReferences } from "@daedalus/db";
-import type { AcceptVisualResultInput, AddChangeRequestTaskInput, ApprovedMockInfo, ApproveMockInput, ApprovePlanInput, ApproveSpecInput, BrowseResult, ChangeRequestWithTasks, CheckOwnerTaskResult, ConfirmApprovedMockInput, CreateChangeRequestInput, CreateInput, createProject, DecideChangeRequestInput, ImportInput, importProject, MarkUatItemInput, mergeKit, MilestoneState, MockApproval, ParsedMilestone, PipelineTask, RejectVisualResultInput, ReleaseGateData, ReleaseShipState, RequeueTaskResult, ReviewData, RunTaskResult, SaveIntakeInput, SecurityTestState, ShapingState, StartMilestoneInput, StartOwnerTaskResult, StartRecordingTarget, TaskRunner, UatDeps, UatRecordingState, UatReplayResultItem, UatScriptInfo, VisualGateData, VisualResultItem, VisualScreen, VisualScreenInput } from "@daedalus/projects";
+import type { AcceptVisualResultInput, AddChangeRequestTaskInput, ApprovedMockInfo, ApproveMockInput, ApprovePlanInput, ApproveSpecInput, BrowseResult, ChangeRequestWithTasks, CheckOwnerTaskResult, ConfirmApprovedMockInput, CreateChangeRequestInput, CreateInput, createProject, DecideChangeRequestInput, ImportInput, importProject, InboxItem, MarkUatItemInput, mergeKit, MilestoneState, MockApproval, ParsedMilestone, PipelineTask, ProjectDocsInfo, RejectVisualResultInput, ReleaseGateData, ReleaseShipState, RequeueTaskResult, ReviewData, RunTaskResult, SaveIntakeInput, SecurityTestState, ShapingState, StartMilestoneInput, StartOwnerTaskResult, StartRecordingTarget, TaskRunner, UatDeps, UatRecordingState, UatReplayResultItem, UatScriptInfo, VisualGateData, VisualResultItem, VisualScreen, VisualScreenInput } from "@daedalus/projects";
 import type { ProfileRules } from "@daedalus/core/profiles";
 import type { TaskStatus } from "@daedalus/core/task-state";
+import type { AntigravityQuotaState, ClaudeLimitState, UsageSnapshot } from "@daedalus/core/usage";
 import type { ProviderEntry, SessionManager } from "@daedalus/providers";
 import type { SessionInfo, TerminalInfo } from "./ws/protocol.js";
 import type { TerminalManager } from "./terminal.js";
@@ -39,6 +40,60 @@ export type ProjectPipelineInfo = {
   milestones: ParsedMilestone[];
   tasks: EnrichedPipelineTask[];
   runningTasksCount?: number;
+};
+
+export type ProjectDocsApiResponse = {
+  project: { id: number; name: string; profile: string };
+} & ProjectDocsInfo;
+
+export type QuickSwitchProject = {
+  id: number;
+  name: string;
+  profile: string;
+  href: string;
+};
+
+export type QuickSwitchTask = {
+  projectId: number;
+  projectName: string;
+  code: string;
+  title: string;
+  status: string;
+  href: string;
+};
+
+export type QuickSwitchDoc = {
+  projectId: number;
+  projectName: string;
+  name: string;
+  path: string;
+  href: string;
+};
+
+export type QuickSwitchIndex = {
+  projects: QuickSwitchProject[];
+  tasks: QuickSwitchTask[];
+  docs: QuickSwitchDoc[];
+};
+
+export type ProviderStatusEntry = {
+  id: string;
+  kind: "acp" | "cli";
+  roles: string[];
+  allowedProfiles: string[];
+  enforcesPermissions: boolean;
+  pinnedVersion: string;
+  installedVersion: string | null;
+  versionStatus: "ok" | "mismatch" | "unknown";
+  versionError: string | null;
+  weeklyTokens: number;
+};
+
+export type ProvidersUsageResponse = {
+  providers: ProviderStatusEntry[];
+  usage: UsageSnapshot;
+  claudeLimit: ClaudeLimitState;
+  antigravityQuota: AntigravityQuotaState;
 };
 
 export type UpdateSettingsInput = {
@@ -99,6 +154,24 @@ export type Services = SessionServices & {
   ): Promise<ShapingState & { ok: true; milestone: MilestoneState }>;
   /** Get project pipeline, milestone tasks, and stage (T5.1). 404 if no such project. */
   getProjectPipeline(projectId: number): Promise<ProjectPipelineInfo>;
+  /** Get project docs index, backlinks, graph, and warnings (T7.2). 404 if no such project. */
+  getProjectDocs(projectId: number, taskCode?: string): Promise<ProjectDocsApiResponse>;
+  /** Search projects, tasks, and docs for the quick switcher (T7.3). */
+  searchWorkspace(projectId?: number): Promise<QuickSwitchIndex>;
+  /** Get current Claude rate-limit and Antigravity manual usage snapshot (T8.1). */
+  getUsageSnapshot(): UsageSnapshot;
+  /** Set owner's Claude weekly cap percentage (1-100 or null) (T8.1). */
+  setClaudeWeeklyCap(weeklyCapPct: number | null): UsageSnapshot;
+  /** Set Antigravity manual quota percentage and/or usedUp mark (T8.1). */
+  setAntigravityManualUsage(input: { percentage?: number | null; usedUp?: boolean }): UsageSnapshot;
+  /** List inbox items and unread count (T8.2). */
+  listInbox(includeRead?: boolean): { items: InboxItem[]; unreadCount: number };
+  /** Mark a single inbox item read (T8.2). */
+  markInboxRead(id: number): InboxItem;
+  /** Mark all inbox items read (T8.2). */
+  markAllInboxRead(): { updated: number };
+  /** Get provider versions, permission status, weekly tokens, and usage/quota snapshot (T8.3). */
+  getProvidersAndUsage(): Promise<ProvidersUsageResponse>;
   /** Run a task in an isolated worktree with automated check execution (T5.3). */
   runTask(projectId: number, taskCode: string): Promise<RunTaskResult>;
   /** Start an owner task ([you]) in an isolated worktree (T5.4). */
@@ -117,8 +190,13 @@ export type Services = SessionServices & {
   getReview(projectId: number, taskCode: string): Promise<ReviewData>;
   /** List all in-review tasks for a project (T6.1). 404 if no such project. */
   listInReviewTasks(projectId: number): Promise<Array<typeof tasks.$inferSelect>>;
-  /** Approve task into release branch (T6.1). */
-  approveTask(projectId: number, taskCode: string, headSha: string): Promise<{ sha: string; status: TaskStatus }>;
+  /** Approve task into release branch (T6.1, T8.4). */
+  approveTask(
+    projectId: number,
+    taskCode: string,
+    headSha: string,
+    explanation?: string,
+  ): Promise<{ sha: string; status: TaskStatus }>;
   /** Send back task with notes (T6.1). */
   sendBack(projectId: number, taskCode: string, notes: string, headSha: string): Promise<{ status: TaskStatus }>;
   /** Discard task, delete branch and worktree, clear notes (T6.1). */

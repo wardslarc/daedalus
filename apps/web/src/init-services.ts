@@ -6,8 +6,9 @@ import { eq } from "drizzle-orm";
 import { openDb, projects, tasks as tasksTable, shapingState } from "@daedalus/db";
 import { branchExists } from "@daedalus/git";
 import { assertProviderAllowed, effectiveGeminiAllowed, ProfileRuleError, rulesFor, validateProjectSettings } from "@daedalus/core/profiles";
-import { acceptRelease, acceptVisualResult, ackGate, addChangeRequestTask, addUatItemFromSpec, approveMockDoc, approvePlanDoc, approveSpecDoc, approveTask, beginMockSession, beginPlanSession, beginSpecInterview, closeAllReviews, confirmApprovedMock, createChangeRequest, createChangeRequestFromFinding, createProject, decideChangeRequest, decideFinding, discardTask, getChangeRequest, getReleaseGate, getReleaseState, getReview, getSecurityTestState, getShapingState, getUatAppConfig, getUatReplayResults, getVisualState, ImportError, importProject, listChangeRequests, listFolders, listInReviewTasks, listUatScripts, markUatItem, mergeKit, realGitOps, recoverGateRunsOnStartup, recoverImpactRunsOnStartup, recoverReleasesOnStartup, recoverReviewsOnStartup, recoverSecurityTestRunsOnStartup, recoverUatSessionsOnStartup, refreshVerifyStage, rejectVisualResult, resolveUatRecordingPath, resolveVisualFilePath, retireUatScript, retryPush, saveIntakeDoc, sendBack, setChecklistItem, setUatAppConfig, setVisualScreenList, shipRelease, startCrossReview, startGateRun, startImpactRun, startMilestoneRelease, startScriptRecording, startSecurityTest, startUatSession, startVisualRun, stopAllGateRuns, stopAllImpactRuns, stopAllSecurityTestRuns, stopAllUatSessions, stopSecurityTestRun, stopUatSession, syncPlanTasksToDb, TaskRunner, uatScreenshot, type UatDeps } from "@daedalus/projects";
-import { loadProviders, repoProvidersFile, SessionManager, syncProviders, type AgentSession } from "@daedalus/providers";
+import { evaluateClaudeLimit, evaluateAntigravityQuota } from "@daedalus/core/usage";
+import { acceptRelease, acceptVisualResult, ackGate, addChangeRequestTask, addUatItemFromSpec, approveMockDoc, approvePlanDoc, approveSpecDoc, approveTask, beginMockSession, beginPlanSession, beginSpecInterview, closeAllReviews, confirmApprovedMock, createChangeRequest, createChangeRequestFromFinding, createProject, decideChangeRequest, decideFinding, discardTask, ensureQuotaInboxItem, getChangeRequest, getProjectDocsIndex, getReleaseGate, getReleaseState, getReview, getSecurityTestState, getShapingState, getUatAppConfig, getUatReplayResults, getUsageSnapshot, getVisualState, ImportError, importProject, listChangeRequests, listFolders, listInboxItems, listInReviewTasks, listProjectDocs, listUatScripts, markAllInboxRead, markInboxItemRead, markUatItem, mergeKit, quotaWarnKey, realGitOps, recordClaudeRateLimit, recoverGateRunsOnStartup, recoverImpactRunsOnStartup, recoverReleasesOnStartup, recoverReviewsOnStartup, recoverSecurityTestRunsOnStartup, recoverUatSessionsOnStartup, refreshVerifyStage, rejectVisualResult, resolveUatRecordingPath, resolveVisualFilePath, retireUatScript, retryPush, saveIntakeDoc, sendBack, SessionTokenTracker, setAntigravityManualUsage, setChecklistItem, setClaudeWeeklyCap, setUatAppConfig, setVisualScreenList, shipRelease, startCrossReview, startGateRun, startImpactRun, startMilestoneRelease, startScriptRecording, startSecurityTest, startUatSession, startVisualRun, stopAllGateRuns, stopAllImpactRuns, stopAllSecurityTestRuns, stopAllUatSessions, stopSecurityTestRun, stopUatSession, syncPlanTasksToDb, TaskRunner, uatScreenshot, type UatDeps, getWeeklyProviderTokens } from "@daedalus/projects";
+import { loadProviders, repoProvidersFile, SessionManager, syncProviders, type AgentSession, checkProviderVersion } from "@daedalus/providers";
 import { SERVICES_KEY, type PipelineStage, type Services, type ServicesHolder } from "./services.js";
 import { toSessionInfo } from "./ws/channel.js";
 import { TerminalManager } from "./terminal.js";
@@ -35,8 +36,40 @@ export function initServices({ dataDir, repoRoot, port }: ServicesOptions): Serv
   const db = openDb(join(dataDir, "daedalus.db"));
   syncProviders(db, providers);
   const home = process.env.DAE_PROJECTS_HOME || homedir();
+  const tokenTracker = new SessionTokenTracker();
+  const knownSessionIds = new Set<AgentSession["id"]>();
   // Run logs (T3.6) live with the database, outside the repo; folders 0700, files 0600.
-  const sessions = new SessionManager({ providers, runLogDir: join(dataDir, "runs") });
+  const sessions = new SessionManager({
+    providers,
+    runLogDir: join(dataDir, "runs"),
+    onUsage: ({ sessionId, providerId, projectId, event }) => {
+      if (event.claudeRateLimit) {
+        const snap = recordClaudeRateLimit(db, event.claudeRateLimit);
+        const state = evaluateClaudeLimit(snap.claude);
+        if (state.status === "warning" || state.status === "limited") {
+          ensureQuotaInboxItem(db, projectId, {
+            providerName: "claude",
+            warnKey: quotaWarnKey(state.status, snap.claude.reading, snap.claude.weeklyCapPct),
+          });
+        }
+      }
+      if (event.used > 0) {
+        tokenTracker.recordUsage(db, sessionId, providerId, event.used);
+      }
+    },
+  });
+  sessions.onChange(() => {
+    const activeIds = new Set(sessions.list().map((s) => s.id));
+    for (const id of knownSessionIds) {
+      if (!activeIds.has(id)) {
+        tokenTracker.forgetSession(id);
+        knownSessionIds.delete(id);
+      }
+    }
+    for (const id of activeIds) {
+      knownSessionIds.add(id);
+    }
+  });
   const terminals = new TerminalManager();
   const runner = new TaskRunner({
     db,
@@ -380,6 +413,136 @@ export function initServices({ dataDir, repoRoot, port }: ServicesOptions): Serv
         runningTasksCount: totalRunning,
       };
     },
+    getProjectDocs: async (projectId, taskCode) => {
+      const project = db.select().from(projects).where(eq(projects.id, projectId)).get();
+      if (!project) throw new ImportError("No such project.", 404);
+      try {
+        syncPlanTasksToDb(db, projectId, project.localPath);
+      } catch {
+        // Missing or unreadable PLAN.md should not block viewing existing docs
+      }
+      const docsIndex = await getProjectDocsIndex(db, projectId, project.localPath, taskCode);
+      return {
+        project: { id: project.id, name: project.name, profile: project.profile },
+        ...docsIndex,
+      };
+    },
+    searchWorkspace: async (activeProjectId) => {
+      const allProjects = db.select().from(projects).all();
+      const sortedProjects = [...allProjects].sort((a, b) => {
+        if (activeProjectId !== undefined) {
+          if (a.id === activeProjectId && b.id !== activeProjectId) return -1;
+          if (b.id === activeProjectId && a.id !== activeProjectId) return 1;
+        }
+        return a.id - b.id;
+      });
+      const cappedProjects = sortedProjects.slice(0, 50);
+
+      const projectById = new Map(allProjects.map((p) => [p.id, p]));
+      const existingTasks = db.select().from(tasksTable).all();
+      const taskCountByProject = new Map<number, number>();
+      for (const t of existingTasks) {
+        taskCountByProject.set(t.projectId, (taskCountByProject.get(t.projectId) ?? 0) + 1);
+      }
+
+      for (const p of cappedProjects) {
+        const shouldSync = p.id === activeProjectId || (taskCountByProject.get(p.id) ?? 0) === 0;
+        if (shouldSync) {
+          try {
+            syncPlanTasksToDb(db, p.id, p.localPath);
+          } catch {
+            // Missing or invalid PLAN.md should not break quick switcher search
+          }
+        }
+      }
+
+      const freshTasks = db.select().from(tasksTable).all();
+      const sortedTasks = [...freshTasks].sort((a, b) => {
+        if (activeProjectId !== undefined) {
+          if (a.projectId === activeProjectId && b.projectId !== activeProjectId) return -1;
+          if (b.projectId === activeProjectId && a.projectId !== activeProjectId) return 1;
+        }
+        return a.id - b.id;
+      });
+
+      const quickProjects = cappedProjects.map((p) => ({
+        id: p.id,
+        name: p.name,
+        profile: p.profile,
+        href: `/projects/${p.id}/pipeline`,
+      }));
+
+      const quickTasks = sortedTasks.slice(0, 500).map((t) => ({
+        projectId: t.projectId,
+        projectName: projectById.get(t.projectId)?.name ?? `Project #${t.projectId}`,
+        code: t.code,
+        title: t.title,
+        status: t.status,
+        href: `/projects/${t.projectId}/pipeline?task=${encodeURIComponent(t.code)}`,
+      }));
+
+      const quickDocs: {
+        projectId: number;
+        projectName: string;
+        name: string;
+        path: string;
+        href: string;
+      }[] = [];
+
+      for (const p of cappedProjects) {
+        if (quickDocs.length >= 500) break;
+        const { docs } = await listProjectDocs(p.localPath, { includeDates: false });
+        for (const d of docs) {
+          if (quickDocs.length >= 500) break;
+          quickDocs.push({
+            projectId: p.id,
+            projectName: p.name,
+            name: d.name,
+            path: d.path,
+            href: `/projects/${p.id}/docs?doc=${encodeURIComponent(d.path)}`,
+          });
+        }
+      }
+
+      return {
+        projects: quickProjects,
+        tasks: quickTasks,
+        docs: quickDocs,
+      };
+    },
+    getUsageSnapshot: () => getUsageSnapshot(db),
+    setClaudeWeeklyCap: (weeklyCapPct) => setClaudeWeeklyCap(db, weeklyCapPct),
+    setAntigravityManualUsage: (input) => setAntigravityManualUsage(db, input),
+    listInbox: (includeRead) => listInboxItems(db, { includeRead }),
+    markInboxRead: (id) => markInboxItemRead(db, id),
+    markAllInboxRead: () => markAllInboxRead(db),
+    getProvidersAndUsage: async () => {
+      const weeklyTokensMap = getWeeklyProviderTokens(db);
+      const providerStatuses = await Promise.all(
+        providers.map(async (p) => {
+          const ver = await checkProviderVersion(p);
+          return {
+            id: p.id,
+            kind: p.kind,
+            roles: [...p.roles],
+            allowedProfiles: [...p.allowedProfiles],
+            enforcesPermissions: p.enforcesPermissions === true,
+            pinnedVersion: p.version,
+            installedVersion: ver.installedVersion,
+            versionStatus: ver.versionStatus,
+            versionError: ver.versionError,
+            weeklyTokens: weeklyTokensMap[p.id] ?? 0,
+          };
+        }),
+      );
+      const usageSnapshot = getUsageSnapshot(db);
+      return {
+        providers: providerStatuses,
+        usage: usageSnapshot,
+        claudeLimit: evaluateClaudeLimit(usageSnapshot.claude),
+        antigravityQuota: evaluateAntigravityQuota(usageSnapshot.antigravity),
+      };
+    },
     getReview: async (projectId, taskCode) => {
       const project = db.select().from(projects).where(eq(projects.id, projectId)).get();
       if (!project) throw new ImportError("No such project.", 404);
@@ -390,10 +553,10 @@ export function initServices({ dataDir, repoRoot, port }: ServicesOptions): Serv
       if (!project) throw new ImportError("No such project.", 404);
       return listInReviewTasks(db, projectId);
     },
-    approveTask: async (projectId, taskCode, headSha) => {
+    approveTask: async (projectId, taskCode, headSha, explanation) => {
       const project = db.select().from(projects).where(eq(projects.id, projectId)).get();
       if (!project) throw new ImportError("No such project.", 404);
-      return approveTask(db, project, taskCode, headSha, { dataDir });
+      return approveTask(db, project, taskCode, headSha, { dataDir, explanation });
     },
     sendBack: async (projectId, taskCode, notes, headSha) => {
       const project = db.select().from(projects).where(eq(projects.id, projectId)).get();

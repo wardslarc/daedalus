@@ -14,6 +14,7 @@ const PROJECT_ROUTES = [
   { path: "/projects/1/review", name: "project-review", h1: "Review", tabLabel: "Review" },
   { path: "/projects/1/release", name: "project-release", h1: "Release gate", tabLabel: "Release gate" },
   { path: "/projects/1/changes", name: "project-changes", h1: "Change requests", tabLabel: "Change requests" },
+  { path: "/projects/1/docs", name: "project-docs", h1: "Docs", tabLabel: "Docs" },
 ] as const;
 
 async function login(page: Page) {
