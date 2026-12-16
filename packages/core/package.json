@@ -16,6 +16,10 @@
     "./task-state": {
       "import": "./src/task-state.ts",
       "types": "./src/task-state.ts"
+    },
+    "./docs": {
+      "import": "./src/docs.ts",
+      "types": "./src/docs.ts"
     }
   },
   "scripts": {
