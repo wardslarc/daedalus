@@ -1261,5 +1261,76 @@ And then final response:
       const reviewRuns3 = db.select().from(runs).where(eq(runs.taskId, t1!.id)).all().filter((r) => r.role === "review");
       expect(reviewRuns3.at(-1)?.providerId).toBe(provClaude.id);
     }, 30_000);
+
+    it("owner task ([you], implement run with providerId null) uses Claude even when antigravity is verified", async () => {
+      const [proj] = db.insert(projects).values({
+        name: "Personal Owner CrossReview",
+        localPath: repoDir,
+        profile: "personal",
+        geminiAllowed: true,
+        defaultBranch: "main",
+      }).returning().all();
+
+      const provClaude = db.select().from(providers).where(eq(providers.name, "claude")).get()!;
+
+      git(repoDir, "checkout", "-b", "daedalus/tu2", "daedalus/release-v1.0");
+      writeFileSync(join(repoDir, "u2.ts"), "export const u2 = 2;\n");
+      git(repoDir, "add", ".");
+      git(repoDir, "commit", "-m", "implement tu2 as owner");
+      git(repoDir, "checkout", "main");
+
+      const [t2] = db.insert(tasks).values({
+        projectId: proj!.id,
+        code: "TU2",
+        title: "Owner Task CrossReview",
+        tag: "you",
+        status: "in-review",
+        branch: "daedalus/tu2",
+      }).returning().all();
+
+      db.insert(runs).values({
+        taskId: t2!.id,
+        providerId: null,
+        role: "implement",
+        start: new Date().toISOString(),
+        end: new Date().toISOString(),
+        exitStatus: 0,
+        checkExitCode: 0,
+        checkOutput: "ok",
+      }).run();
+
+      const started: string[] = [];
+      const spy = {
+        start: async (
+          p: Parameters<SessionManager["start"]>[0],
+          provId: string,
+          opts?: Parameters<SessionManager["start"]>[2],
+        ) => {
+          started.push(provId);
+          return manager.start(p, provId, opts);
+        },
+      };
+
+      const res = await startCrossReview(
+        {
+          db,
+          dataDir,
+          sessions: spy,
+          providers: [
+            fake("claude", ["work", "client", "personal"], true),
+            fake("antigravity", ["client", "personal"], true),
+          ],
+        },
+        proj!.id,
+        "TU2",
+      );
+      await res.promise;
+
+      const rev = db.select().from(reviews).where(eq(reviews.id, res.reviewId)).get()!;
+      expect(rev.reviewer).toBe("claude");
+      expect(started).toEqual(["claude", "claude"]);
+      const reviewRun = db.select().from(runs).where(eq(runs.taskId, t2!.id)).all().find((r) => r.role === "review");
+      expect(reviewRun?.providerId).toBe(provClaude.id);
+    }, 30_000);
   });
 });

@@ -650,16 +650,21 @@ export async function startCrossReview(
     throw new ReviewError("no implement run", 409);
   }
 
-  const writerProviderRow = db
-    .select()
-    .from(providersTable)
-    .where(eq(providersTable.id, latestImplementRun.providerId))
-    .get();
+  const writerProviderRow =
+    latestImplementRun.providerId !== null
+      ? db
+          .select()
+          .from(providersTable)
+          .where(eq(providersTable.id, latestImplementRun.providerId))
+          .get()
+      : undefined;
 
   const writerName = (writerProviderRow?.name ?? "").toLowerCase();
 
   let reviewer = "claude";
-  if (project.profile === "work") {
+  if (task.tag === "you" || latestImplementRun.providerId === null) {
+    reviewer = "claude";
+  } else if (project.profile === "work") {
     reviewer = "claude";
   } else {
     const other = writerName === "claude" ? "antigravity" : "claude";

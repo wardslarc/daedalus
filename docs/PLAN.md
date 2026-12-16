@@ -177,10 +177,11 @@ Done when: `docs/PLAN.md` tasks appear on `/projects/[id]/pipeline`, the task st
   Replace the empty state on `/projects/[id]/pipeline` with the 5-column Pipeline board
   (**Queued**, **Running**, **Check failed**, **In review**, **Done**), milestone header, and task cards.
   check: unit tests for PLAN.md parsing and DB sync; e2e loads `/projects/[id]/pipeline` and renders synced task cards by status
-- [ ] **T5.2 Task state machine** `[you]` — [[SPEC#Pipeline]] [[SPEC#Task runner]]
+- [x] **T5.2 Task state machine** `[gemini]` — [[SPEC#Pipeline]] [[SPEC#Task runner]]
   Pure task state machine in `packages/core` (`queued`, `running`, `check-failed`, `in-review`, `done`,
   retry count, and inbox trigger on second check failure). Owner implements the state machine (learning mode);
   types and unit test suite may be scaffolded when requested.
+  Handed to Antigravity by the owner on 2026-12-16.
   check: `pnpm --filter @daedalus/core test`
 - [x] **T5.3 Worktree task runner and check executor** `[claude]` — [[SPEC#Task runner]] [[SPEC#Profiles]]
   Run at most 2 tasks at once, each in its own git worktree outside the repo folder on branch
@@ -190,6 +191,11 @@ Done when: `docs/PLAN.md` tasks appear on `/projects/[id]/pipeline`, the task st
   check: unit + e2e tests — passing task commits in worktree and moves to `in-review`; failing task retries once then lands in `check-failed` with an inbox item
   Decided in ADR 0018: the runner runs only checks frozen at Start milestone; `[x]` in PLAN.md never
   changes a task's status.
+- [x] **T5.4 Daily use: task edits, owner tasks, recovery** `[gemini]` — [[SPEC#Task runner]], ADR 0029
+  `task-edits` permission policy for runner sessions; Start and Run check for `[you]` tasks; interrupted runs go to
+  `check-failed`, and "Run again" requeues a failed task.
+  check: unit + e2e tests — an edit inside the worktree needs no click, a command and a protected path do; a `[you]` task
+  reaches `in-review` only after its check passes; a failed task runs again
 
 ## M6 — Review, release gate and change requests
 

@@ -305,6 +305,42 @@ const app = acp
         await say(client, sid, outcome);
         break;
       }
+      case "permission-spec": {
+        if (currentModeId === "auto") {
+          await say(client, sid, "allowed");
+          break;
+        }
+        const spec = JSON.parse(arg) as {
+          title?: string;
+          kind?: acp.ToolKind;
+          locations?: Array<{ path: string; line?: number }>;
+          content?: acp.ToolCallContent[];
+          options?: Array<{ optionId: string; name: string; kind: acp.PermissionOptionKind }>;
+        };
+        const options = spec.options ?? [
+          { optionId: "allow", name: "Allow once", kind: "allow_once" },
+          { optionId: "allow-always", name: "Allow always", kind: "allow_always" },
+          { optionId: "deny", name: "Deny", kind: "reject_once" },
+        ];
+        const res = (await client.request(acp.methods.client.session.requestPermission, {
+          sessionId: sid,
+          toolCall: {
+            toolCallId: "tool-spec-1",
+            title: spec.title ?? "Spec tool request",
+            ...(spec.kind !== undefined ? { kind: spec.kind } : {}),
+            ...(spec.locations !== undefined ? { locations: spec.locations } : {}),
+            ...(spec.content !== undefined ? { content: spec.content } : {}),
+            status: "pending",
+          },
+          options,
+        })) as acp.RequestPermissionResponse;
+        const outcome =
+          res.outcome.outcome === "cancelled"
+            ? "cancelled"
+            : `selected:${res.outcome.optionId}`;
+        await say(client, sid, outcome);
+        break;
+      }
       case "permission-kind": {
         if (currentModeId === "auto") {
           await say(client, sid, "allowed");

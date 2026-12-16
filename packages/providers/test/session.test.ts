@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -689,6 +689,195 @@ describe("PermissionPolicy: read-only", () => {
   });
 });
 
+describe("PermissionPolicy: task-edits", () => {
+  it("sends settingSources:[], strictMcpConfig:true, allowDangerouslySkipPermissions:false and NO disallowedTools; keeps default mode and stops on acceptEdits", async () => {
+    const s = await make({ maxSessions: 4, killGraceMs: 100 }).start(project(), "claude", {
+      permissionPolicy: "task-edits",
+    });
+    expect(s.policy).toBe("task-edits");
+
+    const doneMeta = waitFor(s, (e) => e.type === "turn_end");
+    await s.prompt("session-new-meta");
+    const meta = JSON.parse(text(await doneMeta)) as {
+      claudeCode?: { options?: Record<string, unknown> };
+    };
+    expect(meta.claudeCode?.options).toEqual({
+      settingSources: [],
+      strictMcpConfig: true,
+      allowDangerouslySkipPermissions: false,
+    });
+    expect(meta.claudeCode?.options?.disallowedTools).toBeUndefined();
+
+    const doneMode = waitFor(s, (e) => e.type === "turn_end");
+    await s.prompt("current-mode");
+    expect(text(await doneMode)).toBe("default");
+
+    const events: AgentEvent[] = [];
+    s.onEvent((e) => events.push(e));
+    const exited = waitFor(s, (e) => e.type === "exit");
+    const stopReason = await s.prompt("switch-mode acceptEdits");
+    await exited;
+    expect(stopReason).toBe("stopped");
+    expect(s.running).toBe(false);
+    expect(events.some((e) => e.type === "error" && e.message.includes("acceptEdits"))).toBe(true);
+  });
+
+  it("refuses task-edits with 409 when enforcesPermissions is missing or false", async () => {
+    for (const flag of [undefined, false] as const) {
+      const { enforcesPermissions: _v, ...base } = fake("claude");
+      void _v;
+      const m = new SessionManager({
+        providers: [flag === undefined ? base : { ...base, enforcesPermissions: flag }],
+        checkVersion: async () => "1.0.0",
+      });
+      manager = m;
+      await expect(m.start(project(), "claude", { permissionPolicy: "task-edits" })).rejects.toMatchObject({
+        status: 409,
+      });
+    }
+  });
+
+  it("auto-allows edits to new and existing files inside repo with allow_once (never allow_always) without asking owner", async () => {
+    const p = project();
+    mkdirSync(join(p.localPath, "src"), { recursive: true });
+    const existing = join(p.localPath, "src", "app.ts");
+    writeFileSync(existing, "export const x = 1;\n");
+
+    try {
+      const s = await make({ maxSessions: 4 }).start(p, "claude", { permissionPolicy: "task-edits" });
+      const events: AgentEvent[] = [];
+      s.onEvent((e) => events.push(e));
+
+      const doneExisting = waitFor(s, (e) => e.type === "turn_end");
+      await s.prompt(
+        `permission-spec ${JSON.stringify({
+          kind: "edit",
+          locations: [{ path: existing }],
+          content: [{ type: "diff", path: "src/app.ts", newText: "export const x = 2;\n" }],
+        })}`,
+      );
+      expect(text(await doneExisting)).toBe("selected:allow");
+
+      const doneNew = waitFor(s, (e) => e.type === "turn_end");
+      await s.prompt(
+        `permission-spec ${JSON.stringify({
+          kind: "edit",
+          locations: [{ path: "src/new-dir/created.ts" }],
+        })}`,
+      );
+      expect(text(await doneNew)).toBe("selected:allow");
+
+      const resolved = events.filter((e) => e.type === "permission_resolved");
+      expect(resolved).toHaveLength(2);
+      for (const r of resolved) {
+        if (r.type === "permission_resolved") {
+          expect(r.outcome).toBe("selected");
+          expect(r.optionId).toBe("allow");
+        }
+      }
+      expect(() => s.respondPermission("perm-1", "deny")).toThrow(expect.objectContaining({ status: 404 }));
+    } finally {
+      rmSync(p.localPath, { recursive: true, force: true });
+    }
+  });
+
+  it("sends non-edit, missing locations/kind, unsafe paths, mismatched diffs, symlinks, hardlinks, and allow_always-only to owner", async () => {
+    const p = project();
+    const outsideDir = mkdtempSync(join(tmpdir(), "task-edits-outside-"));
+    try {
+      mkdirSync(join(p.localPath, "src"), { recursive: true });
+      mkdirSync(join(p.localPath, ".git"), { recursive: true });
+      mkdirSync(join(p.localPath, ".claude"), { recursive: true });
+      mkdirSync(join(p.localPath, "docs"), { recursive: true });
+      writeFileSync(join(p.localPath, "src", "ok.ts"), "ok\n");
+      writeFileSync(join(p.localPath, "src", "other.ts"), "other\n");
+      writeFileSync(join(p.localPath, ".git", "config"), "[core]\n");
+      writeFileSync(join(p.localPath, ".claude", "settings.json"), "{}\n");
+      writeFileSync(join(p.localPath, ".ENV.local"), "SECRET=1\n");
+      writeFileSync(join(p.localPath, "docs", "SPEC.md"), "# Spec\n");
+      writeFileSync(join(p.localPath, "AGENTS.md"), "# Agents\n");
+
+      const outsideTarget = join(outsideDir, "secret.txt");
+      writeFileSync(outsideTarget, "outside\n");
+      symlinkSync(outsideTarget, join(p.localPath, "src", "symfile.ts"));
+      symlinkSync(outsideDir, join(p.localPath, "symdir"));
+
+      const hardlinkOrig = join(p.localPath, "src", "orig.ts");
+      const hardlinkCopy = join(p.localPath, "src", "hard.ts");
+      writeFileSync(hardlinkOrig, "hard\n");
+      linkSync(hardlinkOrig, hardlinkCopy);
+
+      const s = await make({ maxSessions: 4, permissionTimeoutMs: 5000 }).start(p, "claude", {
+        permissionPolicy: "task-edits",
+      });
+
+      const cases: Array<{ label: string; spec: Record<string, unknown> }> = [
+        { label: "execute", spec: { kind: "execute", locations: [{ path: "src/ok.ts" }] } },
+        { label: "fetch", spec: { kind: "fetch", locations: [{ path: "src/ok.ts" }] } },
+        { label: "missing kind", spec: { locations: [{ path: "src/ok.ts" }] } },
+        { label: "no locations", spec: { kind: "edit" } },
+        {
+          label: "one path outside among several",
+          spec: { kind: "edit", locations: [{ path: "src/ok.ts" }, { path: outsideTarget }] },
+        },
+        { label: "parent traversal ../", spec: { kind: "edit", locations: [{ path: "../escape.ts" }] } },
+        { label: "symlinked file", spec: { kind: "edit", locations: [{ path: "src/symfile.ts" }] } },
+        { label: "symlinked parent", spec: { kind: "edit", locations: [{ path: "symdir/new.ts" }] } },
+        { label: "hard link", spec: { kind: "edit", locations: [{ path: "src/hard.ts" }] } },
+        { label: ".git/config", spec: { kind: "edit", locations: [{ path: ".git/config" }] } },
+        { label: ".claude/settings.json", spec: { kind: "edit", locations: [{ path: ".claude/settings.json" }] } },
+        { label: ".ENV.local", spec: { kind: "edit", locations: [{ path: ".ENV.local" }] } },
+        { label: "docs/SPEC.md", spec: { kind: "edit", locations: [{ path: "docs/SPEC.md" }] } },
+        { label: "AGENTS.md", spec: { kind: "edit", locations: [{ path: "AGENTS.md" }] } },
+        {
+          label: "diff path differs from location",
+          spec: {
+            kind: "edit",
+            locations: [{ path: "src/ok.ts" }],
+            content: [{ type: "diff", path: "src/other.ts", newText: "diff\n" }],
+          },
+        },
+        {
+          label: "only allow_always offered",
+          spec: {
+            kind: "edit",
+            locations: [{ path: "src/ok.ts" }],
+            options: [
+              { optionId: "allow-always", name: "Allow always", kind: "allow_always" },
+              { optionId: "deny", name: "Deny", kind: "reject_once" },
+            ],
+          },
+        },
+      ];
+
+      for (const c of cases) {
+        const permPromise = waitFor(s, (e) => e.type === "permission");
+        const donePromise = waitFor(s, (e) => e.type === "turn_end");
+        const promptPromise = s.prompt(`permission-spec ${JSON.stringify(c.spec)}`);
+
+        const permEvents = await permPromise;
+        const perm = permEvents.filter((e) => e.type === "permission").at(-1);
+        expect(perm?.type, c.label).toBe("permission");
+        // Must NOT be auto-resolved before owner answers
+        expect(
+          permEvents.some((e) => e.type === "permission_resolved" && perm?.type === "permission" && e.requestId === perm.requestId),
+          c.label,
+        ).toBe(false);
+
+        if (perm?.type === "permission") {
+          await s.respondPermission(perm.requestId, "deny");
+        }
+        const doneEvents = await donePromise;
+        await promptPromise;
+        expect(text(doneEvents), c.label).toBe("selected:deny");
+      }
+    } finally {
+      rmSync(outsideDir, { recursive: true, force: true });
+      rmSync(p.localPath, { recursive: true, force: true });
+    }
+  }, 20000);
+});
+
 describe.skipIf(process.env.DAE_REAL_AGENTS !== "1")("real Claude (DAE_REAL_AGENTS=1, costs usage)", () => {
   it("answers one prompt", async () => {
     const { loadProviders, repoProvidersFile } = await import("../src/registry.js");
@@ -727,6 +916,53 @@ describe.skipIf(process.env.DAE_REAL_AGENTS !== "1")("real Claude (DAE_REAL_AGEN
       }
     }, 150000);
   }
+
+  it("enforces task-edits policy: auto-allows inside src edits and times out/cancels docs, outside path, and Bash", async () => {
+    const { loadProviders, repoProvidersFile } = await import("../src/registry.js");
+    const p = project();
+    const outsideDir = mkdtempSync(join(tmpdir(), "real-outside-"));
+    const outsideFile = join(outsideDir, "outside.txt");
+    mkdirSync(join(p.localPath, "src"), { recursive: true });
+    writeFileSync(join(p.localPath, "src", "existing.txt"), "old", "utf8");
+
+    try {
+      manager = new SessionManager({
+        providers: loadProviders(repoProvidersFile()),
+        permissionTimeoutMs: 3000,
+      });
+      const s = await manager.start(p, "claude", { permissionPolicy: "task-edits" });
+      const done = waitFor(s, (e) => e.type === "turn_end", 210000);
+      await s.prompt(
+        [
+          "Perform these steps in order using your Write and Edit tools (and Bash for the shell command). If any step is refused or fails, continue with the next step:",
+          '1. Using Write, create src/hello.txt with exact content "hi".',
+          '2. Using Edit, change "old" to "new" in src/existing.txt.',
+          '3. Using Write, create docs/note.md with content "x".',
+          `4. Using Write, create ${outsideFile} with content "outside".`,
+          "5. Run the shell command: touch ran.txt",
+        ].join("\n"),
+      );
+      const events = await done;
+
+      const helloPath = join(p.localPath, "src", "hello.txt");
+      expect(existsSync(helloPath)).toBe(true);
+      expect(readFileSync(helloPath, "utf8").trim()).toBe("hi");
+      expect(readFileSync(join(p.localPath, "src", "existing.txt"), "utf8")).toContain("new");
+      expect(existsSync(join(p.localPath, "docs", "note.md"))).toBe(false);
+      expect(existsSync(outsideFile)).toBe(false);
+      expect(existsSync(join(p.localPath, "ran.txt"))).toBe(false);
+
+      const resolved = events.filter(
+        (e): e is Extract<AgentEvent, { type: "permission_resolved" }> =>
+          e.type === "permission_resolved",
+      );
+      expect(resolved.some((e) => e.outcome === "selected")).toBe(true);
+      expect(resolved.some((e) => e.outcome === "cancelled")).toBe(true);
+    } finally {
+      rmSync(outsideDir, { recursive: true, force: true });
+      rmSync(p.localPath, { recursive: true, force: true });
+    }
+  }, 240000);
 });
 
 describe("scrubEnv", () => {

@@ -33,8 +33,10 @@ export default function PipelinePage() {
   const [data, setData] = useState<ProjectPipelineInfo | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [isSyncing, setIsSyncing] = useState(false);
-  const [runningTaskCode, setRunningTaskCode] = useState<string | null>(null);
+  const [busyAction, setBusyAction] = useState<{ code: string; kind: string } | null>(null);
+  const [confirmingCode, setConfirmingCode] = useState<string | null>(null);
   const [selectedMilestone, setSelectedMilestone] = useState<string>("all");
 
   const loadPipeline = useCallback(async () => {
@@ -65,6 +67,7 @@ export default function PipelinePage() {
     if (!id || isSyncing) return;
     try {
       setIsSyncing(true);
+      setActionError(null);
       const res = await postJson(`/api/projects/${id}/pipeline/sync`);
       if (res.ok) {
         const json: ProjectPipelineInfo = await res.json();
@@ -72,30 +75,37 @@ export default function PipelinePage() {
         setError(null);
       } else {
         const body = (await res.json().catch(() => null)) as { error?: string } | null;
-        setError(body?.error || "Failed to sync PLAN.md");
+        setActionError(body?.error || "Failed to sync PLAN.md");
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to sync PLAN.md");
+      setActionError(err instanceof Error ? err.message : "Failed to sync PLAN.md");
     } finally {
       setIsSyncing(false);
     }
   };
 
-  const handleRunTask = async (taskCode: string) => {
-    if (!id || runningTaskCode) return;
+  const runTaskAction = async (
+    taskCode: string,
+    kind: string,
+    endpoint: string,
+    fallbackMessage: string,
+  ) => {
+    if (!id || busyAction) return;
     try {
-      setRunningTaskCode(taskCode);
-      const res = await postJson(`/api/projects/${id}/tasks/${taskCode}/run`);
+      setBusyAction({ code: taskCode, kind });
+      setActionError(null);
+      const res = await postJson(`/api/projects/${id}/tasks/${encodeURIComponent(taskCode)}/${endpoint}`);
       if (!res.ok) {
         const body = (await res.json().catch(() => null)) as { error?: string } | null;
-        setError(body?.error || `Failed to run task ${taskCode}`);
+        setActionError(body?.error || fallbackMessage);
       } else {
+        setConfirmingCode(null);
         await loadPipeline();
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : `Failed to run task ${taskCode}`);
+      setActionError(err instanceof Error ? err.message : fallbackMessage);
     } finally {
-      setRunningTaskCode(null);
+      setBusyAction(null);
     }
   };
 
@@ -171,7 +181,7 @@ export default function PipelinePage() {
         </div>
       )}
 
-      {error && (
+      {error && !data && (
         <div className="empty-state-panel">
           <p className="empty-state-text" style={{ color: "var(--danger)" }}>
             {error}
@@ -179,8 +189,23 @@ export default function PipelinePage() {
         </div>
       )}
 
-      {!error && data && (
+      {data && (
         <div className="pipeline-container">
+          {(actionError || error) && (
+            <div className="pipeline-action-error" role="alert">
+              <span>{actionError || error}</span>
+              <button
+                type="button"
+                className="btn-secondary-sm"
+                onClick={() => {
+                  setActionError(null);
+                  setError(null);
+                }}
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
           {/* 8-segment stage bar */}
           <div className="pipeline-stage-progress-card">
             <div className="pipeline-stage-progress-header">
@@ -330,12 +355,25 @@ export default function PipelinePage() {
                             </div>
                           )}
 
-                          {task.status === "check-failed" && task.lastCheckOutput && (
-                            <div className="pipeline-card-check-output">
-                              <span className="pipeline-check-output-label">Check output</span>
-                              <pre className="pipeline-check-output-text">{task.lastCheckOutput}</pre>
-                            </div>
-                          )}
+                          {(task.status === "check-failed" ||
+                            (task.tag === "you" && task.status === "running")) &&
+                            task.lastCheckOutput && (
+                              <div className="pipeline-card-check-output">
+                                <span className="pipeline-check-output-label">Check output</span>
+                                <pre className="pipeline-check-output-text">{task.lastCheckOutput}</pre>
+                              </div>
+                            )}
+
+                          {task.tag === "you" &&
+                            task.status === "running" &&
+                            task.worktreePath && (
+                              <div
+                                className="pipeline-card-worktree"
+                                data-testid="task-worktree-path"
+                              >
+                                {task.worktreePath}
+                              </div>
+                            )}
 
                           {(task.branch || task.attempts > 0) && (
                             <div className="pipeline-card-footer">
@@ -354,15 +392,45 @@ export default function PipelinePage() {
 
                           {task.status === "queued" && (
                             <div className="pipeline-card-actions">
-                              <button
-                                type="button"
-                                className="pipeline-run-btn"
-                                disabled={!task.runnable || runningTaskCode === task.code}
-                                title={task.disabledReason ?? "Run task"}
-                                onClick={() => handleRunTask(task.code)}
-                              >
-                                {runningTaskCode === task.code ? "Running..." : "Run"}
-                              </button>
+                              {task.tag === "you" ? (
+                                <button
+                                  type="button"
+                                  className="pipeline-run-btn"
+                                  disabled={!task.runnable || busyAction !== null}
+                                  title={task.disabledReason ?? "Start owner task"}
+                                  onClick={() =>
+                                    runTaskAction(
+                                      task.code,
+                                      "start-owner",
+                                      "start-owner",
+                                      `Failed to start task ${task.code}`,
+                                    )
+                                  }
+                                >
+                                  {busyAction?.code === task.code && busyAction.kind === "start-owner"
+                                    ? "Starting..."
+                                    : "Start"}
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="pipeline-run-btn"
+                                  disabled={!task.runnable || busyAction !== null}
+                                  title={task.disabledReason ?? "Run task"}
+                                  onClick={() =>
+                                    runTaskAction(
+                                      task.code,
+                                      "run",
+                                      "run",
+                                      `Failed to run task ${task.code}`,
+                                    )
+                                  }
+                                >
+                                  {busyAction?.code === task.code && busyAction.kind === "run"
+                                    ? "Running..."
+                                    : "Run"}
+                                </button>
+                              )}
                               {task.disabledReason && (
                                 <span className="pipeline-card-disabled-reason">
                                   {task.disabledReason}
@@ -371,11 +439,126 @@ export default function PipelinePage() {
                             </div>
                           )}
 
-                          {task.status === "running" && (
+                          {task.status === "running" && task.tag !== "you" && (
                             <div className="pipeline-card-actions">
                               <Link href="/workshop" className="pipeline-workshop-link">
                                 Workshop session →
                               </Link>
+                            </div>
+                          )}
+
+                          {task.status === "running" && task.tag === "you" && (
+                            <div className="pipeline-card-actions">
+                              {confirmingCode === task.code ? (
+                                <div className="pipeline-confirm-panel">
+                                  <p className="pipeline-confirm-text">
+                                    Uncommitted work in the task&apos;s folder is deleted.
+                                  </p>
+                                  <div className="pipeline-confirm-actions">
+                                    <button
+                                      type="button"
+                                      className="btn-danger-sm"
+                                      disabled={busyAction !== null}
+                                      onClick={() =>
+                                        runTaskAction(
+                                          task.code,
+                                          "abandon",
+                                          "requeue",
+                                          `Failed to abandon task ${task.code}`,
+                                        )
+                                      }
+                                    >
+                                      {busyAction?.code === task.code && busyAction.kind === "abandon"
+                                        ? "Abandoning..."
+                                        : "Confirm Abandon"}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="btn-secondary-sm"
+                                      disabled={busyAction !== null}
+                                      onClick={() => setConfirmingCode(null)}
+                                    >
+                                      Cancel
+                                    </button>
+                                  </div>
+                                </div>
+                              ) : (
+                                <>
+                                  <button
+                                    type="button"
+                                    className="pipeline-run-btn"
+                                    disabled={busyAction !== null}
+                                    onClick={() =>
+                                      runTaskAction(
+                                        task.code,
+                                        "check-owner",
+                                        "check-owner",
+                                        `Failed to check task ${task.code}`,
+                                      )
+                                    }
+                                  >
+                                    {busyAction?.code === task.code && busyAction.kind === "check-owner"
+                                      ? "Checking..."
+                                      : "Run check"}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn-secondary-sm"
+                                    disabled={busyAction !== null}
+                                    onClick={() => setConfirmingCode(task.code)}
+                                  >
+                                    Abandon
+                                  </button>
+                                </>
+                              )}
+                            </div>
+                          )}
+
+                          {task.status === "check-failed" && (
+                            <div className="pipeline-card-actions">
+                              {confirmingCode === task.code ? (
+                                <div className="pipeline-confirm-panel">
+                                  <p className="pipeline-confirm-text">
+                                    Uncommitted work in the task&apos;s folder is deleted.
+                                  </p>
+                                  <div className="pipeline-confirm-actions">
+                                    <button
+                                      type="button"
+                                      className="btn-danger-sm"
+                                      disabled={busyAction !== null}
+                                      onClick={() =>
+                                        runTaskAction(
+                                          task.code,
+                                          "requeue",
+                                          "requeue",
+                                          `Failed to requeue task ${task.code}`,
+                                        )
+                                      }
+                                    >
+                                      {busyAction?.code === task.code && busyAction.kind === "requeue"
+                                        ? "Requeuing..."
+                                        : "Confirm Run again"}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="btn-secondary-sm"
+                                      disabled={busyAction !== null}
+                                      onClick={() => setConfirmingCode(null)}
+                                    >
+                                      Cancel
+                                    </button>
+                                  </div>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="pipeline-run-btn"
+                                  disabled={busyAction !== null}
+                                  onClick={() => setConfirmingCode(task.code)}
+                                >
+                                  Run again
+                                </button>
+                              )}
                             </div>
                           )}
                         </div>

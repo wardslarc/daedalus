@@ -762,6 +762,87 @@ describe("@daedalus/db", () => {
         .run();
     }).toThrowError(/UNIQUE constraint failed/i);
   });
+
+  it("migration 0019 makes runs.provider_id nullable without cascade-deleting rows that reference runs", () => {
+    const src = fileURLToPath(new URL("../migrations", import.meta.url));
+    const old = mkdtempSync(join(tmpdir(), "dae-mig-0019-"));
+    cpSync(src, old, { recursive: true });
+    const journalPath = join(old, "meta", "_journal.json");
+    const journal = JSON.parse(readFileSync(journalPath, "utf8")) as { entries: { idx: number }[] };
+    journal.entries = journal.entries.filter((e) => e.idx <= 18);
+    writeFileSync(journalPath, JSON.stringify(journal));
+
+    const file = join(mkdtempSync(join(tmpdir(), "dae-db-")), "d.db");
+    const before = openDb(file, { migrationsFolder: old });
+    const [proj] = before
+      .insert(projects)
+      .values({ name: "Mig19", localPath: "/tmp/mig19", profile: "personal" })
+      .returning()
+      .all();
+    const [prov] = before
+      .insert(providers)
+      .values({
+        name: "claude",
+        kind: "acp",
+        launchCommand: "claude",
+        roles: ["implement"],
+        allowedProfiles: ["personal"],
+      })
+      .returning()
+      .all();
+    const [task] = before
+      .insert(tasks)
+      .values({ projectId: proj!.id, code: "T1", title: "Owner Mig", tag: "you" })
+      .returning()
+      .all();
+    const [existingRun] = before
+      .insert(runs)
+      .values({
+        taskId: task!.id,
+        providerId: prov!.id,
+        role: "implement",
+        start: "2026-01-01T00:00:00Z",
+        end: "2026-01-01T00:01:00Z",
+        exitStatus: 0,
+        checkExitCode: 0,
+        checkOutput: "passed",
+      })
+      .returning()
+      .all();
+    before.$client
+      .prepare("CREATE TABLE run_refs (id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE)")
+      .run();
+    before.$client.prepare("INSERT INTO run_refs (id, run_id) VALUES (1, ?)").run(existingRun!.id);
+    before.$client.close();
+
+    const after = openDb(file);
+    const keptRuns = after.select().from(runs).all();
+    expect(keptRuns).toHaveLength(1);
+    expect(keptRuns[0]?.id).toBe(existingRun!.id);
+    expect(keptRuns[0]?.providerId).toBe(prov!.id);
+    expect(keptRuns[0]?.checkOutput).toBe("passed");
+
+    const refRow = after.$client.prepare("SELECT id, run_id FROM run_refs WHERE id = 1").get() as
+      | { id: number; run_id: number }
+      | undefined;
+    expect(refRow).toEqual({ id: 1, run_id: existingRun!.id });
+    expect(after.$client.pragma("foreign_keys", { simple: true })).toBe(1);
+
+    const [ownerRun] = after
+      .insert(runs)
+      .values({
+        taskId: task!.id,
+        providerId: null,
+        role: "implement",
+        start: "2026-01-02T00:00:00Z",
+        end: "2026-01-02T00:01:00Z",
+        exitStatus: 0,
+      })
+      .returning()
+      .all();
+    expect(ownerRun?.providerId).toBeNull();
+    after.$client.close();
+  });
 });
 
 describe("openDb transactions", () => {

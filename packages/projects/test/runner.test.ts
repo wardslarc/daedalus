@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,6 +9,8 @@ import {
   openDb,
   projects,
   providers,
+  reviewAcks,
+  reviews,
   runs,
   shapingState,
   tasks,
@@ -19,22 +22,29 @@ import {
   type TaskState,
   type Transition,
 } from "@daedalus/core/task-state";
-import type { SessionProject } from "@daedalus/providers";
+import type { PermissionPolicy, ProviderEntry, SessionProject } from "@daedalus/providers";
 import { TaskRunner, TaskRunnerError, type TaskRunnerGitOps } from "../src/runner.js";
 import type { CheckResult } from "../src/check-exec.js";
+import { ackGate, approveTask, getReview } from "../src/review.js";
 
 class FakeSessionManager {
   readonly startedSessions: Array<{
     project: SessionProject;
     providerId: string;
+    permissionPolicy?: PermissionPolicy;
     prompts: string[];
     stopped: boolean;
   }> = [];
 
-  async start(project: SessionProject, providerId: string) {
+  async start(
+    project: SessionProject,
+    providerId: string,
+    opts?: { permissionPolicy?: PermissionPolicy },
+  ) {
     const sessionRecord = {
       project,
       providerId,
+      permissionPolicy: opts?.permissionPolicy,
       prompts: [] as string[],
       stopped: false,
     };
@@ -770,5 +780,688 @@ describe("TaskRunner (T5.3, ADR 0018)", () => {
     expect(runsRows).toHaveLength(0);
     const inboxRows = db.select().from(inbox).where(eq(inbox.projectId, projectId)).all();
     expect(inboxRows).toHaveLength(0);
+  });
+});
+
+function gitCmd(cwd: string, ...args: string[]): string {
+  return execFileSync("git", args, {
+    cwd,
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: "Test",
+      GIT_AUTHOR_EMAIL: "test@example.com",
+      GIT_COMMITTER_NAME: "Test",
+      GIT_COMMITTER_EMAIL: "test@example.com",
+    },
+  }).trim();
+}
+
+function initGitProject(dir: string): void {
+  mkdirSync(join(dir, "docs"), { recursive: true });
+  gitCmd(dir, "init", "--initial-branch=main");
+  gitCmd(dir, "config", "user.name", "Test");
+  gitCmd(dir, "config", "user.email", "test@example.com");
+  writeFileSync(join(dir, "README.md"), "# Test repo\n", "utf8");
+  writeFileSync(join(dir, "docs", "PLAN.md"), "# Plan\n## M1 — v1.0\n", "utf8");
+  gitCmd(dir, "add", ".");
+  gitCmd(dir, "commit", "-m", "init");
+  gitCmd(dir, "branch", "daedalus/release-v1.0");
+}
+
+function makeRegistryEntry(id: string, enforcesPermissions?: boolean): ProviderEntry {
+  return {
+    id,
+    kind: "acp",
+    command: "fake",
+    args: [],
+    roles: ["coder"],
+    allowedProfiles: ["work", "client", "personal"],
+    version: "1.0.0",
+    ...(enforcesPermissions !== undefined ? { enforcesPermissions } : {}),
+  };
+}
+
+describe("TaskRunner (T5.4 daily use, owner tasks, recovery)", () => {
+  let testDir: string;
+  let dataDir: string;
+  let db: DaedalusDb;
+  let projectId: number;
+  let repoDir: string;
+  let fakeSessions: FakeSessionManager;
+
+  beforeEach(() => {
+    testDir = mkdtempSync(join(tmpdir(), "daedalus-runner-t54-"));
+    dataDir = join(testDir, "data");
+    repoDir = join(testDir, "repo");
+    mkdirSync(dataDir, { recursive: true });
+    db = openDb(join(dataDir, "test.db"));
+    initGitProject(repoDir);
+    fakeSessions = new FakeSessionManager();
+
+    db.insert(providers)
+      .values([
+        {
+          name: "claude",
+          kind: "acp",
+          launchCommand: "claude-agent-acp",
+          roles: ["coder"],
+          allowedProfiles: ["work", "client", "personal"],
+        },
+        {
+          name: "antigravity",
+          kind: "acp",
+          launchCommand: "agy",
+          roles: ["coder"],
+          allowedProfiles: ["client", "personal"],
+        },
+      ])
+      .run();
+
+    const [proj] = db
+      .insert(projects)
+      .values({
+        name: "T5.4 Project",
+        localPath: repoDir,
+        profile: "personal",
+        geminiAllowed: true,
+        defaultBranch: "main",
+      })
+      .returning()
+      .all();
+    projectId = proj!.id;
+
+    db.insert(shapingState)
+      .values({
+        projectId,
+        activeMilestoneCode: "M1",
+        activeMilestoneVersion: "v1.0",
+        activeMilestoneBranch: "daedalus/release-v1.0",
+        activeMilestoneFrozen: true,
+        activeMilestoneStartedAt: new Date().toISOString(),
+      })
+      .run();
+  });
+
+  afterEach(() => {
+    db.$client.close();
+    rmSync(testDir, { recursive: true, force: true });
+  });
+
+  it("passes permissionPolicy task-edits when enforcesPermissions is true, else ask-owner, and includes new prompt instructions", async () => {
+    db.insert(tasks)
+      .values([
+        {
+          projectId,
+          code: "T2.1",
+          title: "Verified Claude Task",
+          tag: "claude",
+          checkCommand: "true",
+          status: "queued",
+          milestoneCode: "M1",
+          frozenAt: new Date().toISOString(),
+        },
+        {
+          projectId,
+          code: "T2.2",
+          title: "Unverified Gemini Task",
+          tag: "gemini",
+          checkCommand: "true",
+          status: "queued",
+          milestoneCode: "M1",
+          frozenAt: new Date().toISOString(),
+        },
+      ])
+      .run();
+
+    const runnerWithRegistry = new TaskRunner({
+      db,
+      dataDir,
+      sessions: fakeSessions,
+      providers: [makeRegistryEntry("claude", true), makeRegistryEntry("antigravity", false)],
+      runCheck: async () => ({ ok: true, exitCode: 0, timedOut: false, output: "ok" }),
+    });
+
+    await runnerWithRegistry.runTask(projectId, "T2.1");
+    await runnerWithRegistry.runTask(projectId, "T2.2");
+
+    expect(fakeSessions.startedSessions[0]?.permissionPolicy).toBe("task-edits");
+    expect(fakeSessions.startedSessions[1]?.permissionPolicy).toBe("ask-owner");
+
+    const prompt = fakeSessions.startedSessions[0]?.prompts[0] ?? "";
+    expect(prompt).toContain("AGENTS.md");
+    expect(prompt).toContain("docs/SPEC.md");
+    expect(prompt).toContain(".env*");
+
+    // Missing registry entry -> ask-owner
+    db.insert(tasks)
+      .values({
+        projectId,
+        code: "T2.3",
+        title: "No Registry Task",
+        tag: "claude",
+        checkCommand: "true",
+        status: "queued",
+        milestoneCode: "M1",
+        frozenAt: new Date().toISOString(),
+      })
+      .run();
+
+    const runnerNoRegistry = new TaskRunner({
+      db,
+      dataDir,
+      sessions: fakeSessions,
+      runCheck: async () => ({ ok: true, exitCode: 0, timedOut: false, output: "ok" }),
+    });
+    await runnerNoRegistry.runTask(projectId, "T2.3");
+    expect(fakeSessions.startedSessions[2]?.permissionPolicy).toBe("ask-owner");
+  });
+
+  it("dead run that throws after run row exists moves task to check-failed, adds one inbox item, keeps worktree, and frees slot", async () => {
+    db.insert(tasks)
+      .values([
+        {
+          projectId,
+          code: "T3.1",
+          title: "Crashing Task",
+          tag: "claude",
+          checkCommand: "true",
+          status: "queued",
+          milestoneCode: "M1",
+          frozenAt: new Date().toISOString(),
+        },
+        {
+          projectId,
+          code: "T3.2",
+          title: "Next Task",
+          tag: "claude",
+          checkCommand: "true",
+          status: "queued",
+          milestoneCode: "M1",
+          frozenAt: new Date().toISOString(),
+        },
+      ])
+      .run();
+
+    const crashingSessions: FakeSessionManager = new FakeSessionManager();
+    const origStart = crashingSessions.start.bind(crashingSessions);
+    crashingSessions.start = async (project, providerId, opts) => {
+      const s = await origStart(project, providerId, opts);
+      if (project.localPath.endsWith("t3.1")) {
+        s.prompt = async () => {
+          throw new Error("agent crashed mid-turn");
+        };
+      }
+      return s;
+    };
+
+    const runner = new TaskRunner({
+      db,
+      dataDir,
+      sessions: crashingSessions,
+      runCheck: async () => ({ ok: true, exitCode: 0, timedOut: false, output: "ok" }),
+    });
+
+    await expect(runner.runTask(projectId, "T3.1")).rejects.toThrow("agent crashed mid-turn");
+
+    const deadTask = db.select().from(tasks).where(eq(tasks.code, "T3.1")).get()!;
+    expect(deadTask.status).toBe("check-failed");
+    expect(deadTask.attempts).toBe(2);
+
+    const runRows = db.select().from(runs).where(eq(runs.taskId, deadTask.id)).all();
+    expect(runRows).toHaveLength(1);
+    expect(runRows[0]?.end).not.toBeNull();
+    expect(runRows[0]?.exitStatus).toBe(1);
+
+    const inboxRows = db.select().from(inbox).where(eq(inbox.projectId, projectId)).all();
+    expect(inboxRows).toHaveLength(1);
+    expect(inboxRows[0]?.kind).toBe("failed_check");
+
+    // Worktree kept
+    expect(existsSync(join(dataDir, "worktrees", String(projectId), "t3.1"))).toBe(true);
+    // Slot free
+    expect(runner.listRunning()).toHaveLength(0);
+    const nextRes = await runner.runTask(projectId, "T3.2");
+    expect(nextRes.ok).toBe(true);
+  });
+
+  it("recoverOnStartup closes open implement runs, moves running agent tasks to check-failed with one inbox item, keeps worktree, leaves owner tasks alone", () => {
+    const provClaude = db.select().from(providers).where(eq(providers.name, "claude")).get()!;
+    const agentWorktree = join(dataDir, "worktrees", String(projectId), "t3.10");
+    mkdirSync(agentWorktree, { recursive: true });
+
+    const [agentTask, ownerTask] = db
+      .insert(tasks)
+      .values([
+        {
+          projectId,
+          code: "T3.10",
+          title: "Crashed Agent Task",
+          tag: "claude",
+          checkCommand: "true",
+          status: "running",
+          attempts: 1,
+          branch: "daedalus/t3.10",
+          milestoneCode: "M1",
+          frozenAt: new Date().toISOString(),
+        },
+        {
+          projectId,
+          code: "T3.11",
+          title: "Active Owner Task",
+          tag: "you",
+          checkCommand: "true",
+          status: "running",
+          attempts: 1,
+          branch: "daedalus/t3.11",
+          milestoneCode: "M1",
+          frozenAt: new Date().toISOString(),
+        },
+      ])
+      .returning()
+      .all();
+
+    const [openRun] = db
+      .insert(runs)
+      .values({
+        taskId: agentTask!.id,
+        providerId: provClaude.id,
+        role: "implement",
+        start: "2026-01-01T00:00:00Z",
+      })
+      .returning()
+      .all();
+
+    const runner = new TaskRunner({ db, dataDir, sessions: fakeSessions });
+    const recovered = runner.recoverOnStartup();
+
+    expect(recovered.map((t) => t.code)).toEqual(["T3.10"]);
+
+    const updatedAgent = db.select().from(tasks).where(eq(tasks.id, agentTask!.id)).get()!;
+    expect(updatedAgent.status).toBe("check-failed");
+    expect(updatedAgent.attempts).toBe(2);
+
+    const updatedOwner = db.select().from(tasks).where(eq(tasks.id, ownerTask!.id)).get()!;
+    expect(updatedOwner.status).toBe("running");
+
+    const updatedRun = db.select().from(runs).where(eq(runs.id, openRun!.id)).get()!;
+    expect(updatedRun.end).not.toBeNull();
+    expect(updatedRun.exitStatus).toBe(1);
+
+    const inboxRows = db.select().from(inbox).where(eq(inbox.projectId, projectId)).all();
+    expect(inboxRows).toHaveLength(1);
+    expect(inboxRows[0]?.link).toBe(`/projects/${projectId}/pipeline#T3.10`);
+
+    expect(existsSync(agentWorktree)).toBe(true);
+  });
+
+  it("requeueTask happy path: cleans worktree & branch, deletes review_acks, formats redacted review_notes with earlier notes above, and feeds second run prompt; also abandons running owner task", async () => {
+    const [failedTask] = db
+      .insert(tasks)
+      .values({
+        projectId,
+        code: "T3.20",
+        title: "Retryable Task",
+        tag: "claude",
+        checkCommand: "exit 1",
+        status: "queued",
+        milestoneCode: "M1",
+        frozenAt: new Date().toISOString(),
+        reviewNotes: "Earlier owner note: keep SQL parameterized",
+      })
+      .returning()
+      .all();
+
+    let shouldFail = true;
+    const secretToken = "ghp_1234567890abcdefghijklmnopqrstuvwxyz";
+    const bigTail = "x".repeat(4500);
+    const runner = new TaskRunner({
+      db,
+      dataDir,
+      sessions: fakeSessions,
+      runCheck: async () =>
+        shouldFail
+          ? { ok: false, exitCode: 1, timedOut: false, output: `FAIL ${secretToken}\n${bigTail}` }
+          : { ok: true, exitCode: 0, timedOut: false, output: "all good" },
+    });
+
+    const firstRes = await runner.runTask(projectId, "T3.20");
+    expect(firstRes.status).toBe("check-failed");
+
+    const worktreeDir = join(dataDir, "worktrees", String(projectId), "t3.20");
+    expect(existsSync(worktreeDir)).toBe(true);
+    db.insert(reviewAcks).values({ taskId: failedTask!.id, gate: "check", note: "old ack" }).run();
+
+    const reqRes = await runner.requeueTask(projectId, "T3.20");
+    expect(reqRes.status).toBe("queued");
+
+    expect(existsSync(worktreeDir)).toBe(false);
+    const branches = gitCmd(repoDir, "branch", "--list", "daedalus/t3.20");
+    expect(branches).toBe("");
+    expect(db.select().from(reviewAcks).where(eq(reviewAcks.taskId, failedTask!.id)).all()).toHaveLength(0);
+
+    const requeuedRow = db.select().from(tasks).where(eq(tasks.id, failedTask!.id)).get()!;
+    expect(requeuedRow.status).toBe("queued");
+    expect(requeuedRow.attempts).toBe(0);
+    expect(requeuedRow.branch).toBeNull();
+    expect(requeuedRow.reviewNotes).toBeTruthy();
+    expect(requeuedRow.reviewNotes!.length).toBeLessThanOrEqual(4000);
+    expect(requeuedRow.reviewNotes).not.toContain(secretToken);
+    expect(requeuedRow.reviewNotes).toMatch(/^Earlier owner note: keep SQL parameterized\n\nOutput of the failed check:\nFAIL /);
+
+    // Second run gets the notes in its prompt
+    shouldFail = false;
+    const secondRes = await runner.runTask(projectId, "T3.20");
+    expect(secondRes.status).toBe("in-review");
+    const secondPrompt = fakeSessions.startedSessions.at(-1)?.prompts[0] ?? "";
+    expect(secondPrompt).toContain("## Review Notes");
+    expect(secondPrompt).toContain("Earlier owner note: keep SQL parameterized");
+    expect(secondPrompt).toContain("Output of the failed check:");
+
+    // Abandoning a running owner task moves running -> check-failed -> queued and cleans worktree/branch
+    db.insert(tasks)
+      .values({
+        projectId,
+        code: "T3.21",
+        title: "Abandon Owner",
+        tag: "you",
+        checkCommand: "true",
+        status: "queued",
+        milestoneCode: "M1",
+        frozenAt: new Date().toISOString(),
+      })
+      .run();
+    const startedOwner = await runner.startOwnerTask(projectId, "T3.21");
+    expect(existsSync(startedOwner.worktreePath)).toBe(true);
+    await runner.requeueTask(projectId, "T3.21");
+    expect(existsSync(startedOwner.worktreePath)).toBe(false);
+    expect(gitCmd(repoDir, "branch", "--list", "daedalus/t3.21")).toBe("");
+    expect(db.select().from(tasks).where(eq(tasks.code, "T3.21")).get()?.status).toBe("queued");
+  });
+
+  it("requeueTask succeeds when worktree folder was manually removed (prunes stale git worktree before deleting branch) and starting again works", async () => {
+    db.insert(tasks)
+      .values({
+        projectId,
+        code: "T3.22",
+        title: "Missing Worktree Requeue",
+        tag: "claude",
+        checkCommand: "true",
+        status: "queued",
+        milestoneCode: "M1",
+        frozenAt: new Date().toISOString(),
+      })
+      .run();
+
+    let shouldFail = true;
+    const runner = new TaskRunner({
+      db,
+      dataDir,
+      sessions: fakeSessions,
+      runCheck: async () =>
+        shouldFail
+          ? { ok: false, exitCode: 1, timedOut: false, output: "check failed" }
+          : { ok: true, exitCode: 0, timedOut: false, output: "check passed" },
+    });
+
+    const firstRes = await runner.runTask(projectId, "T3.22");
+    expect(firstRes.status).toBe("check-failed");
+
+    const worktreeDir = join(dataDir, "worktrees", String(projectId), "t3.22");
+    expect(existsSync(worktreeDir)).toBe(true);
+    expect(gitCmd(repoDir, "branch", "--list", "daedalus/t3.22")).toContain("daedalus/t3.22");
+
+    // Simulate owner deleting the worktree folder by hand while git still tracks it
+    rmSync(worktreeDir, { recursive: true, force: true });
+    expect(existsSync(worktreeDir)).toBe(false);
+
+    const reqRes = await runner.requeueTask(projectId, "T3.22");
+    expect(reqRes.status).toBe("queued");
+    expect(gitCmd(repoDir, "branch", "--list", "daedalus/t3.22")).toBe("");
+
+    const requeuedRow = db.select().from(tasks).where(eq(tasks.code, "T3.22")).get()!;
+    expect(requeuedRow.status).toBe("queued");
+    expect(requeuedRow.branch).toBeNull();
+
+    // Starting the task again works with a fresh worktree and branch
+    shouldFail = false;
+    const secondRes = await runner.runTask(projectId, "T3.22");
+    expect(secondRes.ok).toBe(true);
+    expect(secondRes.status).toBe("in-review");
+    expect(existsSync(worktreeDir)).toBe(true);
+    expect(gitCmd(repoDir, "branch", "--list", "daedalus/t3.22")).toContain("daedalus/t3.22");
+  });
+
+  it("requeueTask refusals (409) and keeps check-failed if branch/worktree still exists after removal error", async () => {
+    db.insert(tasks)
+      .values([
+        { projectId, code: "TR.1", title: "Unfrozen", tag: "claude", checkCommand: "true", status: "check-failed", milestoneCode: "M1", frozenAt: null },
+        { projectId, code: "TR.2", title: "Wrong milestone", tag: "claude", checkCommand: "true", status: "check-failed", milestoneCode: "M2", frozenAt: new Date().toISOString() },
+        { projectId, code: "TR.3", title: "Queued", tag: "claude", checkCommand: "true", status: "queued", milestoneCode: "M1", frozenAt: new Date().toISOString() },
+        { projectId, code: "TR.4", title: "In Review", tag: "claude", checkCommand: "true", status: "in-review", milestoneCode: "M1", frozenAt: new Date().toISOString() },
+        { projectId, code: "TR.5", title: "Running Agent", tag: "claude", checkCommand: "true", status: "running", milestoneCode: "M1", frozenAt: new Date().toISOString() },
+      ])
+      .run();
+
+    const [withActiveReview] = db
+      .insert(tasks)
+      .values({
+        projectId,
+        code: "TR.6",
+        title: "Review Running",
+        tag: "claude",
+        checkCommand: "true",
+        status: "check-failed",
+        milestoneCode: "M1",
+        frozenAt: new Date().toISOString(),
+      })
+      .returning()
+      .all();
+
+    db.insert(reviews)
+      .values({
+        taskId: withActiveReview!.id,
+        reviewer: "claude",
+        status: "running",
+        findings: "[]",
+      })
+      .run();
+
+    const runner = new TaskRunner({ db, dataDir, sessions: fakeSessions });
+    for (const code of ["TR.1", "TR.2", "TR.3", "TR.4", "TR.5", "TR.6"]) {
+      await expect(runner.requeueTask(projectId, code)).rejects.toMatchObject({ status: 409 });
+    }
+
+    // Active run in progress -> 409
+    db.insert(tasks)
+      .values({
+        projectId,
+        code: "TR.7",
+        title: "Active Run",
+        tag: "claude",
+        checkCommand: "true",
+        status: "queued",
+        milestoneCode: "M1",
+        frozenAt: new Date().toISOString(),
+      })
+      .run();
+
+    let releaseSession!: () => void;
+    const holdPrompt = new Promise<void>((r) => {
+      releaseSession = r;
+    });
+    const slowRunner = new TaskRunner({
+      db,
+      dataDir,
+      sessions: {
+        start: async () => ({
+          id: "s-hold",
+          startedAt: new Date().toISOString(),
+          prompt: async () => {
+            await holdPrompt;
+            return "end_turn";
+          },
+          stop: async () => {},
+        }),
+        stopAll: async () => {},
+      },
+      runCheck: async () => ({ ok: true, exitCode: 0, timedOut: false, output: "" }),
+    });
+    const runningPromise = slowRunner.runTask(projectId, "TR.7");
+    await new Promise((r) => setTimeout(r, 30));
+    await expect(slowRunner.requeueTask(projectId, "TR.7")).rejects.toMatchObject({ status: 409 });
+    releaseSession();
+    await runningPromise;
+
+    // If worktree still exists after removeWorktree -> throws and task stays check-failed
+    const stuckWt = join(dataDir, "worktrees", String(projectId), "tr.8");
+    mkdirSync(stuckWt, { recursive: true });
+    db.insert(tasks)
+      .values({
+        projectId,
+        code: "TR.8",
+        title: "Stuck Worktree",
+        tag: "claude",
+        checkCommand: "true",
+        status: "check-failed",
+        attempts: 2,
+        branch: "daedalus/tr.8",
+        milestoneCode: "M1",
+        frozenAt: new Date().toISOString(),
+      })
+      .run();
+
+    const leakyRunner = new TaskRunner({
+      db,
+      dataDir,
+      sessions: fakeSessions,
+      git: {
+        validateBranchName: async () => {},
+        addWorktree: async () => {},
+        removeWorktree: async () => {
+          // fails to actually remove worktreeDir
+        },
+        deleteBranch: async () => {},
+        commitAll: async () => null,
+        branchExists: async () => false,
+      },
+    });
+    await expect(leakyRunner.requeueTask(projectId, "TR.8")).rejects.toThrow(/Worktree still exists/);
+    expect(db.select().from(tasks).where(eq(tasks.code, "TR.8")).get()?.status).toBe("check-failed");
+  });
+
+  it("owner task: start, failed check, passed check commits on branch -> in-review -> approve into release branch; 2 owner tasks running don't block agent run; nothing to review -> 409", async () => {
+    db.insert(tasks)
+      .values([
+        {
+          projectId,
+          code: "T4.1",
+          title: "Owner Feature",
+          tag: "you",
+          checkCommand: "node -e 'process.exit(0)'",
+          status: "queued",
+          milestoneCode: "M1",
+          frozenAt: new Date().toISOString(),
+        },
+        {
+          projectId,
+          code: "T4.2",
+          title: "Second Owner Task",
+          tag: "you",
+          checkCommand: "true",
+          status: "queued",
+          milestoneCode: "M1",
+          frozenAt: new Date().toISOString(),
+        },
+        {
+          projectId,
+          code: "T4.3",
+          title: "Agent Task Alongside 2 Owners",
+          tag: "claude",
+          checkCommand: "true",
+          status: "queued",
+          milestoneCode: "M1",
+          frozenAt: new Date().toISOString(),
+        },
+      ])
+      .run();
+
+    let ownerCheckOk = false;
+    const t43Worktree = join(dataDir, "worktrees", String(projectId), "t4.3");
+    const runner = new TaskRunner({
+      db,
+      dataDir,
+      sessions: fakeSessions,
+      runCheck: async (_command, cwd) => {
+        if (cwd === t43Worktree) {
+          return { ok: true, exitCode: 0, timedOut: false, output: "agent check ok" };
+        }
+        return ownerCheckOk
+          ? { ok: true, exitCode: 0, timedOut: false, output: "owner check ok" }
+          : { ok: false, exitCode: 2, timedOut: false, output: "owner check failed!" };
+      },
+    });
+
+    const started1 = await runner.startOwnerTask(projectId, "T4.1");
+    expect(started1.status).toBe("running");
+    expect(started1.branch).toBe("daedalus/t4.1");
+    expect(existsSync(started1.worktreePath)).toBe(true);
+    // Start makes NO session and NO run row
+    expect(fakeSessions.startedSessions).toHaveLength(0);
+    const t41 = db.select().from(tasks).where(eq(tasks.code, "T4.1")).get()!;
+    expect(db.select().from(runs).where(eq(runs.taskId, t41.id)).all()).toHaveLength(0);
+
+    // Start second owner task too (2 owner tasks running simultaneously)
+    const started2 = await runner.startOwnerTask(projectId, "T4.2");
+    expect(started2.status).toBe("running");
+
+    // Two owner tasks running MUST NOT block agent run
+    const agentRes = await runner.runTask(projectId, "T4.3");
+    expect(agentRes.ok).toBe(true);
+
+    // Failed owner check -> stays running, attempts unchanged, closed run row with providerId: null, no inbox item
+    const failCheck = await runner.checkOwnerTask(projectId, "T4.1");
+    expect(failCheck.ok).toBe(false);
+    expect(failCheck.status).toBe("running");
+    expect(runner.getLastCheckOutput(projectId, "T4.1")).toBe("owner check failed!");
+    const t41AfterFail = db.select().from(tasks).where(eq(tasks.id, t41.id)).get()!;
+    expect(t41AfterFail.status).toBe("running");
+    expect(t41AfterFail.attempts).toBe(1);
+    expect(db.select().from(inbox).where(eq(inbox.projectId, projectId)).all()).toHaveLength(0);
+    const failRun = db.select().from(runs).where(eq(runs.taskId, t41.id)).all();
+    expect(failRun).toHaveLength(1);
+    expect(failRun[0]?.providerId).toBeNull();
+    expect(failRun[0]?.checkExitCode).toBe(2);
+    expect(failRun[0]?.end).not.toBeNull();
+
+    // Pass with nothing committed on branch compared with release branch -> 409 "Nothing to review"
+    ownerCheckOk = true;
+    await expect(runner.checkOwnerTask(projectId, "T4.1")).rejects.toMatchObject({
+      status: 409,
+      message: "Nothing to review",
+    });
+    expect(db.select().from(tasks).where(eq(tasks.id, t41.id)).get()?.status).toBe("running");
+
+    // Write a change in owner worktree, run check -> commit on branch -> in-review -> approve into release branch
+    writeFileSync(join(started1.worktreePath, "owner-work.txt"), "done by owner\n", "utf8");
+    const passCheck = await runner.checkOwnerTask(projectId, "T4.1");
+    expect(passCheck.ok).toBe(true);
+    expect(passCheck.status).toBe("in-review");
+    expect(passCheck.commitSha).toMatch(/^[0-9a-f]{40}$/);
+
+    const projRow = db.select().from(projects).where(eq(projects.id, projectId)).get()!;
+    const reviewData = await getReview(db, projRow, "T4.1", { dataDir });
+    expect(reviewData.headSha).toBe(passCheck.commitSha);
+    for (const g of reviewData.gates) {
+      if (g.status === "needs-ack") {
+        await ackGate(db, projRow, "T4.1", g.id, "owner ack", reviewData.headSha!, g.fingerprint);
+      }
+    }
+
+    const approved = await approveTask(db, projRow, "T4.1", passCheck.commitSha!, { dataDir });
+    expect(approved.status).toBe("done");
+    expect(db.select().from(tasks).where(eq(tasks.id, t41.id)).get()?.status).toBe("done");
+    const releaseShow = gitCmd(repoDir, "show", "daedalus/release-v1.0:owner-work.txt");
+    expect(releaseShow).toBe("done by owner");
   });
 });

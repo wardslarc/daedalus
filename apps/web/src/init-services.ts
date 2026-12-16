@@ -64,6 +64,9 @@ export function initServices({ dataDir, repoRoot, port }: ServicesOptions): Serv
     runner,
     uatDeps,
     runTask: (projectId, taskCode) => runner.runTask(projectId, taskCode),
+    startOwnerTask: (projectId, taskCode) => runner.startOwnerTask(projectId, taskCode),
+    checkOwnerTask: (projectId, taskCode) => runner.checkOwnerTask(projectId, taskCode),
+    requeueTask: (projectId, taskCode) => runner.requeueTask(projectId, taskCode),
     listRunning: () => runner.listRunning(),
     startSession: async (projectId, providerId) => {
       // The folder and profile come from the database, never from the browser.
@@ -318,7 +321,12 @@ export function initServices({ dataDir, repoRoot, port }: ServicesOptions): Serv
         }
       }
 
-      const totalRunning = db.select().from(tasksTable).where(eq(tasksTable.status, "running")).all().length;
+      const totalRunning = db
+        .select()
+        .from(tasksTable)
+        .where(eq(tasksTable.status, "running"))
+        .all()
+        .filter((t) => t.tag !== "you").length;
       const shapingRow = db.select().from(shapingState).where(eq(shapingState.projectId, projectId)).get();
       const activeVer = shapingRow?.activeMilestoneVersion?.toLowerCase();
       const activeCode = shapingRow?.activeMilestoneCode?.toLowerCase();
@@ -333,24 +341,32 @@ export function initServices({ dataDir, repoRoot, port }: ServicesOptions): Serv
             (activeCode && taskMilestone === activeCode))
         );
 
+        const isOwner = t.tag === "you";
         let disabledReason: string | null = null;
-        if (t.tag === "you") {
-          disabledReason = "Owner task";
-        } else if (!t.frozenAt) {
+        if (!t.frozenAt) {
           disabledReason = "Not frozen";
         } else if (!matchesActive) {
           disabledReason = "Not active milestone";
-        } else if (totalRunning >= 2) {
+        } else if (!isOwner && totalRunning >= 2) {
           disabledReason = "2 of 2 running";
         }
 
         const runnable = t.status === "queued" && disabledReason === null;
+        let worktreePath: string | null = null;
+        if (isOwner && t.status === "running") {
+          try {
+            worktreePath = runner.getWorktreePath(projectId, t.code);
+          } catch {
+            worktreePath = null;
+          }
+        }
 
         return {
           ...t,
           lastCheckOutput,
           runnable,
           disabledReason,
+          worktreePath,
         };
       });
 

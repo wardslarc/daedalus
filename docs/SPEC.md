@@ -34,6 +34,9 @@ Sections are linkable as `[[SPEC#<Heading>]]`.
 - At most 2 tasks at once.
 - One git worktree per task, outside the repo folder, branch `daedalus/<task>` made from the current release branch.
 - Fresh agent session per task.
+- A task session may edit files in its own worktree without asking; commands and anything else ask the owner.
+- `[you]` tasks: the owner starts one, works in its worktree and runs the check; it then goes through Review like any task.
+- A failed or interrupted task can be run again from the Pipeline.
 - The server runs the task's check itself. Pass → commit. Fail → one retry, then an inbox item.
 
 ## Workshop

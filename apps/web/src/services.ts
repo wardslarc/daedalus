@@ -6,7 +6,7 @@
  * survives Next's dev reloads).
  */
 import type { DaedalusDb, gateFindings, projects, releases, SectestBudgets, sectestRuns, tasks, uatAppConfig, uatItems, uatMarks, uatReplayRuns, uatScripts, uatSessions, visualReferences } from "@daedalus/db";
-import type { AcceptVisualResultInput, AddChangeRequestTaskInput, ApprovedMockInfo, ApproveMockInput, ApprovePlanInput, ApproveSpecInput, BrowseResult, ChangeRequestWithTasks, ConfirmApprovedMockInput, CreateChangeRequestInput, CreateInput, createProject, DecideChangeRequestInput, ImportInput, importProject, MarkUatItemInput, mergeKit, MilestoneState, MockApproval, ParsedMilestone, PipelineTask, RejectVisualResultInput, ReleaseGateData, ReleaseShipState, ReviewData, RunTaskResult, SaveIntakeInput, SecurityTestState, ShapingState, StartMilestoneInput, StartRecordingTarget, TaskRunner, UatDeps, UatRecordingState, UatReplayResultItem, UatScriptInfo, VisualGateData, VisualResultItem, VisualScreen, VisualScreenInput } from "@daedalus/projects";
+import type { AcceptVisualResultInput, AddChangeRequestTaskInput, ApprovedMockInfo, ApproveMockInput, ApprovePlanInput, ApproveSpecInput, BrowseResult, ChangeRequestWithTasks, CheckOwnerTaskResult, ConfirmApprovedMockInput, CreateChangeRequestInput, CreateInput, createProject, DecideChangeRequestInput, ImportInput, importProject, MarkUatItemInput, mergeKit, MilestoneState, MockApproval, ParsedMilestone, PipelineTask, RejectVisualResultInput, ReleaseGateData, ReleaseShipState, RequeueTaskResult, ReviewData, RunTaskResult, SaveIntakeInput, SecurityTestState, ShapingState, StartMilestoneInput, StartOwnerTaskResult, StartRecordingTarget, TaskRunner, UatDeps, UatRecordingState, UatReplayResultItem, UatScriptInfo, VisualGateData, VisualResultItem, VisualScreen, VisualScreenInput } from "@daedalus/projects";
 import type { ProfileRules } from "@daedalus/core/profiles";
 import type { TaskStatus } from "@daedalus/core/task-state";
 import type { ProviderEntry, SessionManager } from "@daedalus/providers";
@@ -28,6 +28,7 @@ export type EnrichedPipelineTask = PipelineTask & {
   lastCheckOutput?: string | null;
   runnable?: boolean;
   disabledReason?: string | null;
+  worktreePath?: string | null;
 };
 
 export type ProjectPipelineInfo = {
@@ -100,6 +101,12 @@ export type Services = SessionServices & {
   getProjectPipeline(projectId: number): Promise<ProjectPipelineInfo>;
   /** Run a task in an isolated worktree with automated check execution (T5.3). */
   runTask(projectId: number, taskCode: string): Promise<RunTaskResult>;
+  /** Start an owner task ([you]) in an isolated worktree (T5.4). */
+  startOwnerTask(projectId: number, taskCode: string): Promise<StartOwnerTaskResult>;
+  /** Run check for a running owner task ([you]) and commit on pass (T5.4). */
+  checkOwnerTask(projectId: number, taskCode: string): Promise<CheckOwnerTaskResult>;
+  /** Abandon a running owner task or requeue a check-failed task (T5.4). */
+  requeueTask(projectId: number, taskCode: string): Promise<RequeueTaskResult>;
   /** List running tasks across all projects (T5.3). */
   listRunning(): Array<{ projectId: number; taskCode: string; taskId: number }>;
   /** Task runner instance (T5.3). */

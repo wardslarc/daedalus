@@ -99,7 +99,6 @@ export const runs = sqliteTable(
       .notNull()
       .references(() => tasks.id, { onDelete: "cascade" }),
     providerId: integer("provider_id")
-      .notNull()
       .references(() => providers.id, { onDelete: "restrict" }),
     role: text("role", { enum: ["implement", "review", "chat"] }).notNull(),
     start: text("start")

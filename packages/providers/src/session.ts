@@ -6,8 +6,8 @@
  */
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { realpath, stat } from "node:fs/promises";
-import { isAbsolute, relative, resolve } from "node:path";
+import { lstat, realpath, stat } from "node:fs/promises";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { Readable, Writable } from "node:stream";
 import * as acp from "@agentclientprotocol/sdk";
 import { assertProviderAllowed } from "@daedalus/core/profiles";
@@ -31,9 +31,34 @@ export type SessionProject = { id: number; name: string; localPath: string; prof
 
 export type PermissionOption = { optionId: string; name: string; kind: acp.PermissionOptionKind };
 
-export type PermissionPolicy = "ask-owner" | "read-only" | "tools-only";
+export type PermissionPolicy = "ask-owner" | "read-only" | "tools-only" | "task-edits";
 
 export type SessionMcpServer = acp.McpServer;
+
+const FORBIDDEN_EDIT_COMPONENTS = new Set([
+  ".git",
+  ".claude",
+  ".gemini",
+  ".agents",
+  ".mcp.json",
+  "agents.md",
+  "claude.md",
+]);
+
+function isRestrictedPolicy(policy: PermissionPolicy): boolean {
+  return policy === "read-only" || policy === "tools-only" || policy === "task-edits";
+}
+
+function extractLocationPath(loc: unknown): string | null {
+  if (typeof loc === "string") {
+    return loc.trim() === "" ? null : loc;
+  }
+  if (loc && typeof loc === "object" && typeof (loc as { path?: unknown }).path === "string") {
+    const p = (loc as { path: string }).path;
+    return p.trim() === "" ? null : p;
+  }
+  return null;
+}
 
 const CLAUDE_SANDBOX_META = {
   claudeCode: {
@@ -51,6 +76,16 @@ const CLAUDE_SANDBOX_META = {
         "Task",
         "Agent",
       ],
+    },
+  },
+} as const;
+
+const CLAUDE_TASK_EDITS_META = {
+  claudeCode: {
+    options: {
+      settingSources: [],
+      strictMcpConfig: true,
+      allowDangerouslySkipPermissions: false,
     },
   },
 } as const;
@@ -233,12 +268,16 @@ export class AgentSession {
             // Agents use their own tools (as in M0): no client file system or terminal.
             clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
           });
+          const meta =
+            this.permissionPolicy === "tools-only" || this.permissionPolicy === "read-only"
+              ? CLAUDE_SANDBOX_META
+              : this.permissionPolicy === "task-edits"
+                ? CLAUDE_TASK_EDITS_META
+                : undefined;
           const newSessionParams: acp.NewSessionRequest = {
             cwd: folder,
             mcpServers: [...mcpServers],
-            ...(this.permissionPolicy === "tools-only" || this.permissionPolicy === "read-only"
-              ? { _meta: CLAUDE_SANDBOX_META }
-              : {}),
+            ...(meta ? { _meta: meta } : {}),
           };
           const session = await conn.agent.request(acp.methods.agent.session.new, newSessionParams);
           this.acpSessionId = session.sessionId;
@@ -246,7 +285,7 @@ export class AgentSession {
             Array.isArray(session.modes?.availableModes) &&
             session.modes.availableModes.some((m) => m.id === "default");
           if (
-            (this.permissionPolicy === "read-only" || this.permissionPolicy === "tools-only") &&
+            isRestrictedPolicy(this.permissionPolicy) &&
             this.providerId !== "claude" &&
             !hasDefaultMode
           ) {
@@ -467,6 +506,109 @@ export class AgentSession {
     return this.allowedMcpTools.has(tool);
   }
 
+  private async isSafeEditPath(targetPath: string, realSession: string): Promise<boolean> {
+    try {
+      if (
+        typeof targetPath !== "string" ||
+        targetPath.trim() === "" ||
+        targetPath.includes("\0") ||
+        targetPath.includes("\\") ||
+        targetPath.endsWith("/")
+      ) {
+        return false;
+      }
+
+      const absTarget = resolve(realSession, targetPath);
+      const rel = relative(realSession, absTarget);
+      if (!rel || rel === "." || rel.startsWith("..") || isAbsolute(rel)) {
+        return false;
+      }
+
+      const components = rel.split(sep);
+      if (components.length === 0) return false;
+      if (components[0]!.toLowerCase() === "docs") return false;
+
+      for (const comp of components) {
+        if (!comp || comp === "." || comp === "..") return false;
+        const lower = comp.toLowerCase();
+        if (FORBIDDEN_EDIT_COMPONENTS.has(lower) || lower.startsWith(".env")) {
+          return false;
+        }
+      }
+
+      let cur = realSession;
+      for (let i = 0; i < components.length; i++) {
+        cur = join(cur, components[i]!);
+        let st;
+        try {
+          st = await lstat(cur);
+        } catch (err) {
+          const code = (err as { code?: unknown } | null)?.code;
+          if (code === "ENOENT") {
+            return true;
+          }
+          return false;
+        }
+        if (st.isSymbolicLink()) return false;
+        if (i < components.length - 1) {
+          if (!st.isDirectory()) return false;
+        } else {
+          if (!st.isFile() || st.nlink !== 1) return false;
+        }
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async isTaskEditAllowed(toolCall: acp.RequestPermissionRequest["toolCall"]): Promise<boolean> {
+    if (toolCall.kind !== "edit") return false;
+    const locs = toolCall.locations;
+    if (!Array.isArray(locs) || locs.length === 0) return false;
+    if (toolCall.content !== undefined && toolCall.content !== null && !Array.isArray(toolCall.content)) {
+      return false;
+    }
+
+    let realSession: string;
+    try {
+      realSession = await realpath(this.sessionFolder);
+      const sessionStat = await lstat(realSession);
+      if (!sessionStat.isDirectory() || sessionStat.isSymbolicLink()) return false;
+    } catch {
+      return false;
+    }
+
+    const locationPaths: string[] = [];
+    const resolvedLocationSet = new Set<string>();
+    for (const loc of locs) {
+      const p = extractLocationPath(loc);
+      if (!p) return false;
+      locationPaths.push(p);
+      resolvedLocationSet.add(resolve(realSession, p));
+    }
+
+    const diffPaths: string[] = [];
+    if (Array.isArray(toolCall.content)) {
+      for (const entry of toolCall.content) {
+        if (entry && typeof entry === "object" && (entry as { type?: unknown }).type === "diff") {
+          const diffPath = (entry as { path?: unknown }).path;
+          if (typeof diffPath !== "string" || diffPath.trim() === "") return false;
+          if (!resolvedLocationSet.has(resolve(realSession, diffPath))) return false;
+          diffPaths.push(diffPath);
+        }
+      }
+    }
+
+    const allPaths = [...locationPaths, ...diffPaths];
+    try {
+      const checks = await Promise.all(allPaths.map((p) => this.isSafeEditPath(p, realSession)));
+      return checks.every(Boolean);
+    } catch {
+      return false;
+    }
+  }
+
   private async askOwner(params: acp.RequestPermissionRequest, signal: AbortSignal): Promise<acp.RequestPermissionResponse> {
     if (this.ended || this.stopping) return { outcome: { outcome: "cancelled" } };
     const requestId = `perm-${++this.permissionSeq}`;
@@ -515,6 +657,33 @@ export class AgentSession {
       });
 
       return { outcome };
+    }
+
+    if (this.permissionPolicy === "task-edits") {
+      const allowOpt = options.find((o) => o.kind === "allow_once");
+      if (allowOpt && (await this.isTaskEditAllowed(params.toolCall))) {
+        if (this.ended || this.stopping || signal.aborted) {
+          return { outcome: { outcome: "cancelled" } };
+        }
+        const outcome: acp.RequestPermissionOutcome = { outcome: "selected", optionId: allowOpt.optionId };
+        this.emit({
+          type: "permission",
+          requestId,
+          title: params.toolCall.title ?? "Tool call",
+          ...(params.toolCall.kind ? { toolKind: params.toolCall.kind } : {}),
+          options,
+        });
+        this.emit({
+          type: "permission_resolved",
+          requestId,
+          outcome: outcome.outcome,
+          optionId: allowOpt.optionId,
+        });
+        return { outcome };
+      }
+      if (this.ended || this.stopping || signal.aborted) {
+        return { outcome: { outcome: "cancelled" } };
+      }
     }
 
     return new Promise((resolve) => {
@@ -574,7 +743,7 @@ export class AgentSession {
         break;
       case "current_mode_update":
         if (
-          (this.permissionPolicy === "read-only" || this.permissionPolicy === "tools-only") &&
+          isRestrictedPolicy(this.permissionPolicy) &&
           u.currentModeId !== "default" &&
           u.currentModeId !== "plan"
         ) {
@@ -633,7 +802,7 @@ export class SessionManager {
       throw new SessionError(`"${providerId}" isn't allowed on ${project.profile} projects (providers.json).`, 403);
     }
     if (
-      (permissionPolicy === "read-only" || permissionPolicy === "tools-only") &&
+      isRestrictedPolicy(permissionPolicy) &&
       provider.enforcesPermissions !== true
     ) {
       throw new SessionError(
