@@ -47,6 +47,12 @@ export function openDb(dbPath: string = getDefaultDbPath(), options?: OpenDbOpti
   }
   sqlite.pragma("foreign_keys = ON");
 
+  const baseTransaction = db.transaction.bind(db);
+  db.transaction = <T>(
+    transaction: Parameters<typeof baseTransaction<T>>[0],
+    config?: Parameters<typeof baseTransaction<T>>[1],
+  ) => baseTransaction<T>(transaction, { ...config, behavior: config?.behavior ?? "immediate" });
+
   return db;
 }
 

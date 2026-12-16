@@ -64,12 +64,21 @@ describe.skipIf(notImplemented)("task-state machine (T5.2)", () => {
     });
   });
 
+  it("in-review -> requeue (Send back, Discard) -> queued with attempts 0", () => {
+    const res = transition({ status: "in-review", attempts: 2 }, { type: "requeue" });
+    expect(res).toEqual({
+      state: { status: "queued", attempts: 0 },
+      inbox: null,
+    });
+  });
+
   it("every other pair throws", () => {
     const validPairs = new Set([
       "queued:start",
       "running:check-passed",
       "running:check-failed",
       "in-review:approve",
+      "in-review:requeue",
       "check-failed:requeue",
     ]);
 

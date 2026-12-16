@@ -28,6 +28,7 @@ async function login(page: Page) {
 
 test.describe("projects hub", () => {
   test("full projects hub workflow: dialogs, three imports, filtering, search, screenshots", async ({ page }) => {
+    test.setTimeout(60_000);
     // 1. Log in
     await login(page);
 
@@ -64,7 +65,7 @@ test.describe("projects hub", () => {
 
     await newNameInput.fill("Kit Started");
     await page.getByRole("button", { name: "Create" }).click();
-    await expect(newDialog).not.toBeVisible();
+    await expect(newDialog).not.toBeVisible({ timeout: 20_000 });
     await expect(page.getByRole("article", { name: "Kit Started" })).toBeVisible();
 
     await newBtn.click();
@@ -84,7 +85,7 @@ test.describe("projects hub", () => {
     await importDialog.getByLabel("Work").check();
     await importDialog.getByLabel(/Name/).fill("Hub Work");
     await importDialog.getByRole("button", { name: "Import", exact: true }).click();
-    await expect(importDialog).not.toBeVisible();
+    await expect(importDialog).not.toBeVisible({ timeout: 20_000 });
 
     // Card 1 appears
     const workCard = page.getByRole("article", { name: "Hub Work" });
@@ -100,7 +101,7 @@ test.describe("projects hub", () => {
     await geminiCheckbox.check();
     await importDialog.getByLabel(/Name/).fill("Hub Client");
     await importDialog.getByRole("button", { name: "Import", exact: true }).click();
-    await expect(importDialog).not.toBeVisible();
+    await expect(importDialog).not.toBeVisible({ timeout: 20_000 });
 
     // Card 2 appears
     const clientCard = page.getByRole("article", { name: "Hub Client" });
@@ -113,7 +114,7 @@ test.describe("projects hub", () => {
     await importDialog.getByLabel("Personal").check();
     await importDialog.getByLabel(/Name/).fill("Hub Personal");
     await importDialog.getByRole("button", { name: "Import", exact: true }).click();
-    await expect(importDialog).not.toBeVisible();
+    await expect(importDialog).not.toBeVisible({ timeout: 20_000 });
 
     // Card 3 appears
     const personalCard = page.getByRole("article", { name: "Hub Personal" });

@@ -14,6 +14,7 @@ import {
   type DaedalusDb,
 } from "@daedalus/db";
 import {
+  NotImplementedError,
   type TaskEvent,
   type TaskState,
   type Transition,
@@ -674,12 +675,15 @@ describe("TaskRunner (T5.3, ADR 0018)", () => {
       })
       .run();
 
-    // Default transition throws NotImplementedError
+    // Pass an explicit transition throwing NotImplementedError (T5.2 is now implemented)
     const runner = new TaskRunner({
       db,
       dataDir,
       sessions: fakeSessions,
       git: fakeGitOps,
+      transition: () => {
+        throw new NotImplementedError("Task state machine not implemented");
+      },
     });
 
     // First call → 503

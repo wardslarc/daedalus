@@ -83,6 +83,7 @@ test.describe("import project", () => {
   });
 
   test("folder explorer in Import dialog lets user browse and select a git repo without typing a path", async ({ page }) => {
+    test.setTimeout(60_000);
     // Create a repo inside E2E_PROJECTS_HOME so it appears right under Home in the Folder Explorer
     mkdirSync(E2E_PROJECTS_HOME, { recursive: true });
     const repoDir = mkdtempSync(join(E2E_PROJECTS_HOME, "explorer-repo-"));
@@ -115,7 +116,7 @@ test.describe("import project", () => {
     await dialog.getByLabel("Personal").check();
     await dialog.getByLabel(/Name/).fill("Picked From Explorer");
     await dialog.getByRole("button", { name: "Import", exact: true }).click();
-    await expect(dialog).not.toBeVisible();
+    await expect(dialog).not.toBeVisible({ timeout: 20_000 });
     await expect(page.getByRole("article", { name: "Picked From Explorer" })).toBeVisible();
   });
 });

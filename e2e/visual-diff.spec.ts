@@ -181,7 +181,7 @@ Done when: UI screens match mock
       await homeCard.getByRole("button", { name: "Accept" }).click();
       await homeCard.locator("textarea").fill("Intentional home layout improvement");
       await homeCard.getByRole("button", { name: "Confirm accept" }).click();
-      await expect(homeCard.getByText("accepted")).toBeVisible({ timeout: 10_000 });
+      await expect(homeCard.getByText("accepted", { exact: true })).toBeVisible({ timeout: 10_000 });
 
       // Run visual diff again -> accepted home is now "same", settings remains "different"
       await page.getByRole("button", { name: "Run again" }).click();
@@ -193,7 +193,7 @@ Done when: UI screens match mock
       await settingsCard.locator("textarea").fill("Settings spacing differs from mock");
       await settingsCard.locator("input[type='text']").fill("pnpm test:settings");
       await settingsCard.getByRole("button", { name: "Confirm reject" }).click();
-      await expect(settingsCard.getByText("rejected")).toBeVisible({ timeout: 10_000 });
+      await expect(settingsCard.getByText("rejected", { exact: true })).toBeVisible({ timeout: 10_000 });
 
       // Blocking visual finding appears on Release gate
       await expect(page.locator(".release-finding-card", { hasText: "settings" }).first()).toBeVisible();

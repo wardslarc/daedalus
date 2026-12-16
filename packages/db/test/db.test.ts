@@ -1,5 +1,6 @@
+import Database from "better-sqlite3";
 import { describe, expect, it } from "vitest";
-import { cpSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -760,5 +761,120 @@ describe("@daedalus/db", () => {
         })
         .run();
     }).toThrowError(/UNIQUE constraint failed/i);
+  });
+});
+
+describe("openDb transactions", () => {
+  function withFileDb(fn: (db: ReturnType<typeof openDb>, other: Database.Database) => void) {
+    const dir = mkdtempSync(join(tmpdir(), "dae-tx-"));
+    const file = join(dir, "d.db");
+    const db = openDb(file);
+    const other = new Database(file, { timeout: 0 });
+    try {
+      fn(db, other);
+    } finally {
+      other.close();
+      db.$client.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  it("defaults db.transaction() to immediate so concurrent writes are busy and ours commits", () => {
+    withFileDb((db, other) => {
+      let busyErr: unknown;
+      const [inserted] = db.transaction((tx) => {
+        expect(tx.select().from(projects).all()).toEqual([]);
+
+        try {
+          other
+            .prepare("INSERT INTO projects (name, local_path, profile) VALUES (?, ?, ?)")
+            .run("From other", "/tmp/from-other", "personal");
+        } catch (err) {
+          busyErr = err;
+        }
+
+        return tx
+          .insert(projects)
+          .values({ name: "From tx", localPath: "/tmp/from-tx", profile: "personal" })
+          .returning()
+          .all();
+      });
+
+      expect(busyErr).toBeInstanceOf(Database.SqliteError);
+      expect((busyErr as { code?: string }).code).toBe("SQLITE_BUSY");
+      expect(inserted?.name).toBe("From tx");
+      expect(db.select().from(projects).all().map((p) => p.name)).toEqual(["From tx"]);
+      expect(other.prepare("SELECT name FROM projects").all()).toEqual([{ name: "From tx" }]);
+    });
+  });
+
+  it("rolls back a throwing transaction", () => {
+    withFileDb((db) => {
+      expect(() => {
+        db.transaction((tx) => {
+          tx.insert(projects)
+            .values({ name: "Rolled back", localPath: "/tmp/rolled-back", profile: "personal" })
+            .run();
+          throw new Error("boom");
+        });
+      }).toThrowError("boom");
+
+      expect(db.select().from(projects).all()).toEqual([]);
+    });
+  });
+
+  it("rolls back only a caught nested tx.transaction() savepoint", () => {
+    withFileDb((db) => {
+      let innerErr: unknown;
+      db.transaction((tx) => {
+        tx.insert(projects)
+          .values({ name: "Outer", localPath: "/tmp/outer", profile: "personal" })
+          .run();
+
+        try {
+          tx.transaction((nestedTx) => {
+            nestedTx
+              .insert(projects)
+              .values({ name: "Inner", localPath: "/tmp/inner", profile: "personal" })
+              .run();
+            throw new Error("inner boom");
+          });
+        } catch (err) {
+          innerErr = err;
+        }
+      });
+
+      expect(innerErr).toBeInstanceOf(Error);
+      expect((innerErr as Error).message).toBe("inner boom");
+      expect(db.select().from(projects).all().map((p) => p.name)).toEqual(["Outer"]);
+    });
+  });
+
+  it("respects an explicit { behavior: 'deferred' } config", () => {
+    withFileDb((db, other) => {
+      let txErr: unknown;
+      try {
+        db.transaction(
+          (tx) => {
+            expect(tx.select().from(projects).all()).toEqual([]);
+
+            other
+              .prepare("INSERT INTO projects (name, local_path, profile) VALUES (?, ?, ?)")
+              .run("From other", "/tmp/from-other", "personal");
+
+            tx.insert(projects)
+              .values({ name: "From deferred", localPath: "/tmp/from-deferred", profile: "personal" })
+              .run();
+          },
+          { behavior: "deferred" },
+        );
+      } catch (err) {
+        txErr = err;
+      }
+
+      expect(txErr).toBeInstanceOf(Database.SqliteError);
+      expect((txErr as { code?: string }).code).toBe("SQLITE_BUSY_SNAPSHOT");
+      expect(db.select().from(projects).all().map((p) => p.name)).toEqual(["From other"]);
+    });
   });
 });

@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -116,15 +117,17 @@ Done when: Task passes.
       // Record shaping approvals & start milestone
       const db = new DatabaseSync(join(E2E_DATA_DIR, "daedalus.db"), { timeout: 5000 });
       const now = new Date().toISOString();
+      const mockSha = createHash("sha256").update(readFileSync(join(docsDir, "mock.html"))).digest("hex");
+      const planSha = createHash("sha256").update(readFileSync(join(docsDir, "PLAN.md"))).digest("hex");
       db.prepare(
-        `INSERT OR REPLACE INTO shaping_state (project_id, spec_approved_at, mock_approved_at, mock_artifact_url, mock_approved_by, plan_approved_at)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-      ).run(projectId, now, now, "https://example.com/mock", "Tester", now);
+        `INSERT OR REPLACE INTO shaping_state (project_id, spec_approved_at, mock_approved_at, mock_approved_sha256, mock_artifact_url, mock_approved_by, plan_approved_at, plan_approved_sha256)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(projectId, now, now, mockSha, "https://example.com/mock", "Tester", now, planSha);
       db.close();
 
-      const startRes = await post(page, `/api/projects/${projectId}/chat/start-milestone`, {
+      const startRes = await post(page, `/api/projects/${projectId}/chat/plan`, {
+        action: "start-milestone",
         version: "v1.0",
-        milestoneCode: "M1",
       });
       expect(startRes.status).toBe(200);
 
@@ -211,13 +214,13 @@ Done when: Task passes.
       `# Plan
 ## M1 — v1.0 Cross-Review Release
 Done when: Both tasks pass.
-- [ ] **T1.1 Standard Review Task** \`[claude]\` — [[SPEC#Overview]]
-  A task with changes for cross-review.
-  check: echo pass-t1.1
-
 - [ ] **T1.2 Tampered Task FAKE:write-file** \`[claude]\` — [[SPEC#Overview]]
   A task with FAKE:write-file to test tamper detection in cross-review.
   check: echo pass-t1.2
+
+- [ ] **T1.1 Standard Review Task** \`[claude]\` — [[SPEC#Overview]]
+  A task with changes for cross-review.
+  check: echo pass-t1.1
 `,
       "utf8",
     );
@@ -238,15 +241,17 @@ Done when: Both tasks pass.
       // Record shaping approvals & start milestone
       const db = new DatabaseSync(join(E2E_DATA_DIR, "daedalus.db"), { timeout: 5000 });
       const now = new Date().toISOString();
+      const mockSha = createHash("sha256").update(readFileSync(join(docsDir, "mock.html"))).digest("hex");
+      const planSha = createHash("sha256").update(readFileSync(join(docsDir, "PLAN.md"))).digest("hex");
       db.prepare(
-        `INSERT OR REPLACE INTO shaping_state (project_id, spec_approved_at, mock_approved_at, mock_artifact_url, mock_approved_by, plan_approved_at)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-      ).run(projectId, now, now, "https://example.com/mock", "Tester", now);
+        `INSERT OR REPLACE INTO shaping_state (project_id, spec_approved_at, mock_approved_at, mock_approved_sha256, mock_artifact_url, mock_approved_by, plan_approved_at, plan_approved_sha256)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(projectId, now, now, mockSha, "https://example.com/mock", "Tester", now, planSha);
       db.close();
 
-      const startRes = await post(page, `/api/projects/${projectId}/chat/start-milestone`, {
+      const startRes = await post(page, `/api/projects/${projectId}/chat/plan`, {
+        action: "start-milestone",
         version: "v1.0",
-        milestoneCode: "M1",
       });
       expect(startRes.status).toBe(200);
 
@@ -295,9 +300,9 @@ Done when: Both tasks pass.
 
       // Verify findings and triage buckets appear in Review center
       // Buckets: Must fix, Should fix, Nit
-      await expect(page.getByRole("heading", { level: 4, name: "Must fix" })).toBeVisible();
-      await expect(page.getByRole("heading", { level: 4, name: "Should fix" })).toBeVisible();
-      await expect(page.getByRole("heading", { level: 4, name: "Nit" })).toBeVisible();
+      await expect(page.locator(".review-findings-group-header", { hasText: "Must fix" })).toBeVisible();
+      await expect(page.locator(".review-findings-group-header", { hasText: "Should fix" })).toBeVisible();
+      await expect(page.locator(".review-findings-group-header", { hasText: "Nit" })).toBeVisible();
 
       // Verify finding badges
       await expect(page.locator(".badge-must-fix")).toBeVisible();
@@ -321,7 +326,7 @@ Done when: Both tasks pass.
       // Wait for status to show tampered and red notice to appear
       await expect(page.locator(".review-tampered-notice")).toBeVisible({ timeout: 30_000 });
       await expect(
-        page.getByText("The reviewer changed files; its review was discarded."),
+        page.locator(".review-tampered-notice").getByText("The reviewer changed files; its review was discarded."),
       ).toBeVisible();
       await expect(page.locator(".review-cross-review-status-line")).toContainText("tampered");
     } finally {
@@ -378,15 +383,17 @@ Done when: Task passes.
       // Record shaping approvals & start milestone
       const db = new DatabaseSync(join(E2E_DATA_DIR, "daedalus.db"), { timeout: 5000 });
       const now = new Date().toISOString();
+      const mockSha = createHash("sha256").update(readFileSync(join(docsDir, "mock.html"))).digest("hex");
+      const planSha = createHash("sha256").update(readFileSync(join(docsDir, "PLAN.md"))).digest("hex");
       db.prepare(
-        `INSERT OR REPLACE INTO shaping_state (project_id, spec_approved_at, mock_approved_at, mock_artifact_url, mock_approved_by, plan_approved_at)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-      ).run(projectId, now, now, "https://example.com/mock", "Tester", now);
+        `INSERT OR REPLACE INTO shaping_state (project_id, spec_approved_at, mock_approved_at, mock_approved_sha256, mock_artifact_url, mock_approved_by, plan_approved_at, plan_approved_sha256)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(projectId, now, now, mockSha, "https://example.com/mock", "Tester", now, planSha);
       db.close();
 
-      const startRes = await post(page, `/api/projects/${projectId}/chat/start-milestone`, {
+      const startRes = await post(page, `/api/projects/${projectId}/chat/plan`, {
+        action: "start-milestone",
         version: "v1.0",
-        milestoneCode: "M1",
       });
       expect(startRes.status).toBe(200);
 

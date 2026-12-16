@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -29,132 +29,6 @@ function fixtureRepo(name: string): string {
   git(dir, "add", ".");
   git(dir, "commit", "-m", "fixture");
   return dir;
-}
-
-function ensureUatScriptTables(db: DatabaseSync) {
-  try {
-    db.prepare("ALTER TABLE shaping_state ADD COLUMN active_milestone_verify_started_at text").run();
-  } catch {
-    // ignore
-  }
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS uat_items (
-      id integer PRIMARY KEY AUTOINCREMENT NOT NULL,
-      project_id integer NOT NULL,
-      release_version text NOT NULL,
-      position integer NOT NULL,
-      text text NOT NULL,
-      source text NOT NULL,
-      created_at text DEFAULT (CURRENT_TIMESTAMP) NOT NULL
-    );
-    CREATE UNIQUE INDEX IF NOT EXISTS uat_items_project_id_release_version_position_unique ON uat_items (project_id, release_version, position);
-    CREATE TABLE IF NOT EXISTS uat_marks (
-      id integer PRIMARY KEY AUTOINCREMENT NOT NULL,
-      item_id integer NOT NULL,
-      result text NOT NULL,
-      note text,
-      kind text,
-      head_sha text NOT NULL,
-      session_id text,
-      fix_task_id integer,
-      finding_id integer,
-      marked_at text DEFAULT (CURRENT_TIMESTAMP) NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS uat_app_config (
-      id integer PRIMARY KEY AUTOINCREMENT NOT NULL,
-      project_id integer NOT NULL UNIQUE,
-      start_command text NOT NULL,
-      app_url text NOT NULL,
-      updated_at text DEFAULT (CURRENT_TIMESTAMP) NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS uat_sessions (
-      id text PRIMARY KEY NOT NULL,
-      project_id integer NOT NULL,
-      release_version text NOT NULL,
-      head_sha text NOT NULL,
-      status text NOT NULL,
-      error text,
-      started_at text DEFAULT (CURRENT_TIMESTAMP) NOT NULL,
-      ended_at text
-    );
-    CREATE UNIQUE INDEX IF NOT EXISTS uat_sessions_active_project_unique ON uat_sessions (project_id) WHERE status IN ('starting', 'running');
-    CREATE TABLE IF NOT EXISTS uat_scripts (
-      id integer PRIMARY KEY AUTOINCREMENT NOT NULL,
-      project_id integer NOT NULL,
-      item_id integer,
-      item_text text NOT NULL,
-      release_version text NOT NULL,
-      recorded_origin text NOT NULL,
-      head_sha text NOT NULL,
-      session_id text,
-      script_text text NOT NULL,
-      sha256 text NOT NULL,
-      status text DEFAULT 'draft' NOT NULL,
-      retired_reason text,
-      replaced_by integer,
-      created_at text DEFAULT (CURRENT_TIMESTAMP) NOT NULL,
-      updated_at text DEFAULT (CURRENT_TIMESTAMP) NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS uat_replay_runs (
-      id integer PRIMARY KEY AUTOINCREMENT NOT NULL,
-      project_id integer NOT NULL,
-      session_id text,
-      release_version text NOT NULL,
-      head_sha text NOT NULL,
-      kind text DEFAULT 'full' NOT NULL,
-      status text NOT NULL,
-      total_scripts integer DEFAULT 0 NOT NULL,
-      passed_scripts integer DEFAULT 0 NOT NULL,
-      failed_scripts integer DEFAULT 0 NOT NULL,
-      error text,
-      started_at text DEFAULT (CURRENT_TIMESTAMP) NOT NULL,
-      finished_at text
-    );
-    CREATE TABLE IF NOT EXISTS uat_replay_results (
-      id integer PRIMARY KEY AUTOINCREMENT NOT NULL,
-      run_id integer NOT NULL,
-      project_id integer NOT NULL,
-      script_id integer NOT NULL,
-      status text NOT NULL,
-      detail text,
-      trace_path text,
-      duration_ms integer,
-      created_at text DEFAULT (CURRENT_TIMESTAMP) NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS gate_runs (
-      id integer PRIMARY KEY AUTOINCREMENT NOT NULL,
-      project_id integer NOT NULL,
-      release_version text NOT NULL,
-      head_sha text NOT NULL,
-      default_sha text,
-      status text NOT NULL,
-      checks text,
-      error text,
-      started_at text DEFAULT (CURRENT_TIMESTAMP) NOT NULL,
-      finished_at text
-    );
-    CREATE TABLE IF NOT EXISTS gate_findings (
-      id integer PRIMARY KEY AUTOINCREMENT NOT NULL,
-      project_id integer NOT NULL,
-      release_version text NOT NULL,
-      check text NOT NULL,
-      fingerprint text NOT NULL,
-      severity text NOT NULL,
-      title text NOT NULL,
-      detail text,
-      location text,
-      blocking integer NOT NULL,
-      state text DEFAULT 'open' NOT NULL,
-      outcome text,
-      reason text,
-      fix_task_id integer,
-      decided_at text,
-      first_seen_run_id integer,
-      last_seen_run_id integer,
-      created_at text DEFAULT (CURRENT_TIMESTAMP) NOT NULL
-    );
-    CREATE UNIQUE INDEX IF NOT EXISTS gate_findings_project_id_release_version_fingerprint_unique ON gate_findings (project_id, release_version, fingerprint);
-  `);
 }
 
 function deleteProject(id: number) {
@@ -243,17 +117,18 @@ Done when: User can sign in
 
     try {
       const db = new DatabaseSync(join(E2E_DATA_DIR, "daedalus.db"), { timeout: 5000 });
-      ensureUatScriptTables(db);
 
       const now = new Date().toISOString();
+      const mockSha = createHash("sha256").update(readFileSync(join(docsDir, "mock.html"))).digest("hex");
+      const planSha = createHash("sha256").update(readFileSync(join(docsDir, "PLAN.md"))).digest("hex");
       db.prepare(
-        `INSERT OR REPLACE INTO shaping_state (project_id, spec_approved_at, mock_approved_at, mock_artifact_url, mock_approved_by, plan_approved_at)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-      ).run(projectId, now, now, "https://example.com/mock", "Tester", now);
+        `INSERT OR REPLACE INTO shaping_state (project_id, spec_approved_at, mock_approved_at, mock_approved_sha256, mock_artifact_url, mock_approved_by, plan_approved_at, plan_approved_sha256)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(projectId, now, now, mockSha, "https://example.com/mock", "Tester", now, planSha);
 
-      const startRes = await post(page, `/api/projects/${projectId}/chat/start-milestone`, {
+      const startRes = await post(page, `/api/projects/${projectId}/chat/plan`, {
+        action: "start-milestone",
         version: "v1.0",
-        milestoneCode: "M1",
       });
       expect(startRes.status).toBe(200);
 

@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -28,70 +29,6 @@ function fixtureRepo(name: string): string {
   git(dir, "add", ".");
   git(dir, "commit", "-m", "fixture");
   return dir;
-}
-
-function ensureE2ETables(db: DatabaseSync) {
-  try {
-    db.prepare("ALTER TABLE shaping_state ADD COLUMN active_milestone_verify_started_at text").run();
-  } catch {
-    // ignore if already exists
-  }
-  try {
-    db.prepare("ALTER TABLE tasks ADD COLUMN description text").run();
-  } catch {
-    // ignore if already exists
-  }
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS gate_runs (
-      id integer PRIMARY KEY AUTOINCREMENT NOT NULL,
-      project_id integer NOT NULL,
-      release_version text NOT NULL,
-      head_sha text NOT NULL,
-      status text NOT NULL,
-      checks text,
-      error text,
-      started_at text DEFAULT (CURRENT_TIMESTAMP) NOT NULL,
-      finished_at text
-    );
-    CREATE TABLE IF NOT EXISTS gate_findings (
-      id integer PRIMARY KEY AUTOINCREMENT NOT NULL,
-      project_id integer NOT NULL,
-      release_version text NOT NULL,
-      check text NOT NULL,
-      fingerprint text NOT NULL,
-      severity text NOT NULL,
-      title text NOT NULL,
-      detail text,
-      location text,
-      blocking integer NOT NULL,
-      state text DEFAULT 'open' NOT NULL,
-      outcome text,
-      reason text,
-      fix_task_id integer,
-      decided_at text,
-      first_seen_run_id integer,
-      last_seen_run_id integer,
-      created_at text DEFAULT (CURRENT_TIMESTAMP) NOT NULL
-    );
-    CREATE UNIQUE INDEX IF NOT EXISTS gate_findings_project_id_release_version_fingerprint_unique ON gate_findings (project_id, release_version, fingerprint);
-    CREATE TABLE IF NOT EXISTS security_tests (
-      id integer PRIMARY KEY AUTOINCREMENT NOT NULL,
-      project_id integer NOT NULL,
-      name text NOT NULL,
-      path text NOT NULL,
-      sha256 text NOT NULL,
-      command text NOT NULL,
-      created_at text DEFAULT (CURRENT_TIMESTAMP) NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS ship_checklist_ticks (
-      id integer PRIMARY KEY AUTOINCREMENT NOT NULL,
-      project_id integer NOT NULL,
-      release_version text NOT NULL,
-      item_id text NOT NULL,
-      ticked_at text DEFAULT (CURRENT_TIMESTAMP) NOT NULL
-    );
-    CREATE UNIQUE INDEX IF NOT EXISTS ship_checklist_ticks_project_id_release_version_item_id_unique ON ship_checklist_ticks (project_id, release_version, item_id);
-  `);
 }
 
 function deleteProject(id: number) {
@@ -180,18 +117,19 @@ Done when: Release gate checks pass.
 
     try {
       const db = new DatabaseSync(join(E2E_DATA_DIR, "daedalus.db"), { timeout: 5000 });
-      ensureE2ETables(db);
 
       const now = new Date().toISOString();
+      const mockSha = createHash("sha256").update(readFileSync(join(docsDir, "mock.html"))).digest("hex");
+      const planSha = createHash("sha256").update(readFileSync(join(docsDir, "PLAN.md"))).digest("hex");
       db.prepare(
-        `INSERT OR REPLACE INTO shaping_state (project_id, spec_approved_at, mock_approved_at, mock_artifact_url, mock_approved_by, plan_approved_at)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-      ).run(projectId, now, now, "https://example.com/mock", "Tester", now);
+        `INSERT OR REPLACE INTO shaping_state (project_id, spec_approved_at, mock_approved_at, mock_approved_sha256, mock_artifact_url, mock_approved_by, plan_approved_at, plan_approved_sha256)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(projectId, now, now, mockSha, "https://example.com/mock", "Tester", now, planSha);
 
       // Start milestone
-      const startRes = await post(page, `/api/projects/${projectId}/chat/start-milestone`, {
+      const startRes = await post(page, `/api/projects/${projectId}/chat/plan`, {
+        action: "start-milestone",
         version: "v1.0",
-        milestoneCode: "M1",
       });
       expect(startRes.status).toBe(200);
 
@@ -215,7 +153,7 @@ Done when: Release gate checks pass.
 
       // Seed a moderate dependency finding
       db.prepare(
-        `INSERT INTO gate_findings (project_id, release_version, check, fingerprint, severity, title, detail, location, blocking, state)
+        `INSERT INTO gate_findings (project_id, release_version, "check", fingerprint, severity, title, detail, location, blocking, state)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         projectId,
