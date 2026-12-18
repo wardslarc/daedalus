@@ -171,6 +171,7 @@ const app = acp
     currentModeId = "auto";
     const sessionId = "fake-session";
     if (startupNoise) {
+      const nowSec = Math.floor(Date.now() / 1000);
       await client.notify(acp.methods.client.session.update, {
         sessionId,
         update: {
@@ -183,8 +184,8 @@ const app = acp
                   "_claude/rateLimit": {
                     overageStatus: "allowed",
                     unifiedWindows: {
-                      five_hour: { utilization: 0.42, resetsAt: 1900000000, status: "allowed" },
-                      seven_day: { utilization: 0.66, resetsAt: 1900500000, status: "allowed" },
+                      five_hour: { utilization: 0.42, resetsAt: nowSec + 3600, status: "allowed" },
+                      seven_day: { utilization: 0.66, resetsAt: nowSec + 86400, status: "allowed" },
                     },
                   },
                 },

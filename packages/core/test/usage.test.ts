@@ -39,14 +39,127 @@ describe("usage readings and limits (T8.1)", () => {
           },
         },
       },
-      "2026-12-16T07:00:00.000Z",
+      "2027-01-15T07:00:00.000Z",
     );
 
     expect(parsed).toEqual({
       overageStatus: "rejected",
-      readAt: "2026-12-16T07:00:00.000Z",
+      readAt: "2027-01-15T07:00:00.000Z",
       fiveHour: { utilization: 0.91, resetsAt: 1_800_000_000, status: "allowed_warning" },
       sevenDay: { utilization: 0.66, resetsAt: 1_800_500_000, status: "allowed" },
+    });
+  });
+
+  it("parseClaudeRateLimitMeta refuses too-far resetsAt per window, keeps valid other window, and accepts values inside the limit", () => {
+    const readAt = "2026-12-16T07:00:00.000Z";
+    const readAtSec = Math.floor(Date.parse(readAt) / 1000);
+    const fiveHourMax = readAtSec + 6 * 3600;
+    const sevenDayMax = readAtSec + (7 * 24 + 1) * 3600;
+
+    // Exact boundary and just inside limit are accepted
+    const atLimit = parseClaudeRateLimitMeta(
+      {
+        "_claude/rateLimit": {
+          overageStatus: "allowed",
+          unifiedWindows: {
+            five_hour: { utilization: 0.5, resetsAt: fiveHourMax, status: "allowed" },
+            seven_day: { utilization: 0.4, resetsAt: sevenDayMax, status: "allowed" },
+          },
+        },
+      },
+      readAt,
+    );
+    expect(atLimit).toEqual({
+      overageStatus: "allowed",
+      readAt,
+      fiveHour: { utilization: 0.5, resetsAt: fiveHourMax, status: "allowed" },
+      sevenDay: { utilization: 0.4, resetsAt: sevenDayMax, status: "allowed" },
+    });
+
+    const justInside = parseClaudeRateLimitMeta(
+      {
+        "_claude/rateLimit": {
+          unifiedWindows: {
+            five_hour: { utilization: 0.5, resetsAt: fiveHourMax - 1, status: "allowed" },
+            seven_day: { utilization: 0.4, resetsAt: sevenDayMax - 1, status: "allowed" },
+          },
+        },
+      },
+      readAt,
+    );
+    expect(justInside?.fiveHour?.resetsAt).toBe(fiveHourMax - 1);
+    expect(justInside?.sevenDay?.resetsAt).toBe(sevenDayMax - 1);
+
+    // Too-far five_hour is refused while valid seven_day is kept
+    const onlyFiveHourTooFar = parseClaudeRateLimitMeta(
+      {
+        "_claude/rateLimit": {
+          unifiedWindows: {
+            five_hour: { utilization: 0.9, resetsAt: fiveHourMax + 1, status: "rejected" },
+            seven_day: { utilization: 0.3, resetsAt: readAtSec + 3600, status: "allowed" },
+          },
+        },
+      },
+      readAt,
+    );
+    expect(onlyFiveHourTooFar).toEqual({
+      overageStatus: null,
+      readAt,
+      fiveHour: null,
+      sevenDay: { utilization: 0.3, resetsAt: readAtSec + 3600, status: "allowed" },
+    });
+
+    // Too-far seven_day is refused while valid five_hour is kept
+    const onlySevenDayTooFar = parseClaudeRateLimitMeta(
+      {
+        "_claude/rateLimit": {
+          unifiedWindows: {
+            five_hour: { utilization: 0.2, resetsAt: readAtSec + 3600, status: "allowed" },
+            seven_day: { utilization: 0.95, resetsAt: sevenDayMax + 1, status: "rejected" },
+          },
+        },
+      },
+      readAt,
+    );
+    expect(onlySevenDayTooFar).toEqual({
+      overageStatus: null,
+      readAt,
+      fiveHour: { utilization: 0.2, resetsAt: readAtSec + 3600, status: "allowed" },
+      sevenDay: null,
+    });
+
+    // Both windows too far -> null
+    expect(
+      parseClaudeRateLimitMeta(
+        {
+          "_claude/rateLimit": {
+            unifiedWindows: {
+              five_hour: { utilization: 1, resetsAt: fiveHourMax + 1, status: "rejected" },
+              seven_day: { utilization: 1, resetsAt: sevenDayMax + 1, status: "rejected" },
+            },
+          },
+        },
+        readAt,
+      ),
+    ).toBeNull();
+
+    // Past resetsAt and null resetsAt preserve existing behaviour
+    const pastAndNull = parseClaudeRateLimitMeta(
+      {
+        "_claude/rateLimit": {
+          unifiedWindows: {
+            five_hour: { utilization: 0.8, resetsAt: readAtSec - 60, status: "allowed" },
+            seven_day: { utilization: 0.1, resetsAt: null, status: "allowed" },
+          },
+        },
+      },
+      readAt,
+    );
+    expect(pastAndNull).toEqual({
+      overageStatus: null,
+      readAt,
+      fiveHour: { utilization: 0.8, resetsAt: readAtSec - 60, status: "allowed" },
+      sevenDay: { utilization: 0.1, resetsAt: null, status: "allowed" },
     });
   });
 

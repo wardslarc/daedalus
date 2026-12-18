@@ -55,7 +55,15 @@ export type ResolveTaskProviderResult =
       reason: string;
     };
 
-function parseRateLimitWindow(raw: unknown): ClaudeRateLimitWindow | null {
+const HOUR_MS = 60 * 60 * 1000;
+const FIVE_HOUR_MAX_LEAD_MS = 6 * HOUR_MS;
+const SEVEN_DAY_MAX_LEAD_MS = (7 * 24 + 1) * HOUR_MS;
+
+function parseRateLimitWindow(
+  raw: unknown,
+  readAtMs: number,
+  maxLeadMs: number,
+): ClaudeRateLimitWindow | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const obj = raw as Record<string, unknown>;
   const utilization = obj.utilization;
@@ -68,6 +76,9 @@ function parseRateLimitWindow(raw: unknown): ClaudeRateLimitWindow | null {
   }
   const resetsAt =
     typeof obj.resetsAt === "number" && Number.isFinite(obj.resetsAt) ? obj.resetsAt : null;
+  if (resetsAt !== null && (!Number.isFinite(readAtMs) || resetsAt * 1000 > readAtMs + maxLeadMs)) {
+    return null;
+  }
   return {
     utilization,
     resetsAt,
@@ -94,8 +105,13 @@ export function parseClaudeRateLimitMeta(
       ? (windowsRaw as Record<string, unknown>)
       : null;
 
-  const fiveHour = windowsObj ? parseRateLimitWindow(windowsObj.five_hour) : null;
-  const sevenDay = windowsObj ? parseRateLimitWindow(windowsObj.seven_day) : null;
+  const readAtMs = Date.parse(readAt);
+  const fiveHour = windowsObj
+    ? parseRateLimitWindow(windowsObj.five_hour, readAtMs, FIVE_HOUR_MAX_LEAD_MS)
+    : null;
+  const sevenDay = windowsObj
+    ? parseRateLimitWindow(windowsObj.seven_day, readAtMs, SEVEN_DAY_MAX_LEAD_MS)
+    : null;
 
   if (!fiveHour && !sevenDay) return null;
 

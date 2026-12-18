@@ -43,7 +43,7 @@ export function initServices({ dataDir, repoRoot, port }: ServicesOptions): Serv
     providers,
     runLogDir: join(dataDir, "runs"),
     onUsage: ({ sessionId, providerId, projectId, event }) => {
-      if (event.claudeRateLimit) {
+      if (providerId === "claude" && event.claudeRateLimit) {
         const snap = recordClaudeRateLimit(db, event.claudeRateLimit);
         const state = evaluateClaudeLimit(snap.claude);
         if (state.status === "warning" || state.status === "limited") {

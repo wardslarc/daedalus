@@ -44,6 +44,7 @@ afterEach(async () => {
   delete process.env.FAKE_AGENT_PROMPT_MARKER;
   delete process.env.FAKE_AGENT_PID_FILE;
   delete process.env.FAKE_AGENT_STARTUP_NOISE;
+  delete process.env.FAKE_AGENT_RATE_LIMIT;
   await manager?.stopAll();
 });
 
@@ -1005,6 +1006,52 @@ describe("scrubEnv", () => {
       expect(usageInfos[0]?.providerId).toBe("claude");
       expect(usageInfos[0]?.projectId).toBe(p.id);
     } finally {
+      rmSync(p.localPath, { recursive: true, force: true });
+    }
+  });
+
+  it("parses _claude/rateLimit only for provider 'claude' and omits claudeRateLimit for 'antigravity'", async () => {
+    process.env.FAKE_AGENT_STARTUP_NOISE = "1";
+    process.env.FAKE_AGENT_RATE_LIMIT = "1";
+    const usageByProvider = new Map<string, Extract<AgentEvent, { type: "usage" }>[]>();
+    const m = make({
+      maxSessions: 4,
+      onUsage: ({ providerId, event }) => {
+        const list = usageByProvider.get(providerId) ?? [];
+        list.push(event);
+        usageByProvider.set(providerId, list);
+      },
+    });
+    const p = project("personal");
+    try {
+      const agSession = await m.start(p, "antigravity");
+      const agUsage = usageByProvider.get("antigravity")?.[0];
+      expect(agUsage).toBeDefined();
+      expect(agUsage?.used).toBe(1200);
+      expect(agUsage?.claudeRateLimit).toBeUndefined();
+      expect("claudeRateLimit" in (agUsage ?? {})).toBe(false);
+      const agBacklogUsage = agSession.backlog().find((e) => e.type === "usage");
+      expect(agBacklogUsage).toBeDefined();
+      if (agBacklogUsage?.type === "usage") {
+        expect(agBacklogUsage.claudeRateLimit).toBeUndefined();
+        expect("claudeRateLimit" in agBacklogUsage).toBe(false);
+      }
+
+      const claudeSession = await m.start(p, "claude");
+      const claudeUsage = usageByProvider.get("claude")?.[0];
+      expect(claudeUsage).toBeDefined();
+      expect(claudeUsage?.claudeRateLimit).toBeDefined();
+      expect(claudeUsage?.claudeRateLimit?.fiveHour?.utilization).toBe(0.42);
+      expect(claudeUsage?.claudeRateLimit?.sevenDay?.utilization).toBe(0.66);
+      const claudeBacklogUsage = claudeSession.backlog().find((e) => e.type === "usage");
+      expect(claudeBacklogUsage).toBeDefined();
+      if (claudeBacklogUsage?.type === "usage") {
+        expect(claudeBacklogUsage.claudeRateLimit?.fiveHour?.utilization).toBe(0.42);
+        expect(claudeBacklogUsage.claudeRateLimit?.sevenDay?.utilization).toBe(0.66);
+      }
+    } finally {
+      delete process.env.FAKE_AGENT_STARTUP_NOISE;
+      delete process.env.FAKE_AGENT_RATE_LIMIT;
       rmSync(p.localPath, { recursive: true, force: true });
     }
   });

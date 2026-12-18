@@ -789,7 +789,10 @@ export class AgentSession {
         this.emit({ type: "plan", entries: u.entries.map((e) => ({ content: e.content, status: e.status, priority: e.priority })) });
         break;
       case "usage_update": {
-        const claudeRateLimit = parseClaudeRateLimitMeta((u as { _meta?: unknown })._meta);
+        const claudeRateLimit =
+          this.providerId === "claude"
+            ? parseClaudeRateLimitMeta((u as { _meta?: unknown })._meta)
+            : null;
         this.emit({
           type: "usage",
           used: u.used,
